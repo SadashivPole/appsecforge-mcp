@@ -1,4 +1,5 @@
 # AppSecForge-MCP
+[![CI](https://github.com/SadashivPole/appsecforge-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/SadashivPole/appsecforge-mcp/actions/workflows/ci.yml)
 
 Standalone, production-grade, framework-agnostic security orchestration platform.
 
