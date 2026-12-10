@@ -1,0 +1,110 @@
+"""Trivy dependency scanner wrapper (Docker).
+
+Maps every finding to MITRE ATT&CK T1195 (Supply Chain Compromise).
+
+Windows Docker path-mounting: the host target directory is bind-mounted into
+the container at ``/target`` so Trivy can scan it.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from typing import Any
+
+from app.schemas import Finding, Severity
+
+TOOL = "trivy"
+MITRE_ATTACK = "T1195"
+CONTAINER_TARGET = "/target"
+
+_SEVERITY_MAP = {
+    "CRITICAL": "CRITICAL",
+    "HIGH": "HIGH",
+    "MEDIUM": "MEDIUM",
+    "LOW": "LOW",
+    "UNKNOWN": "INFO",
+    "NONE": "INFO",
+}
+
+
+def _normalize_severity(value: Any) -> Severity:
+    return _SEVERITY_MAP.get(str(value).upper(), "INFO")
+
+
+def _normalize_path(container_path: str) -> str:
+    """Map a container path like /target/sub/file.py back to host-relative."""
+    if container_path.startswith(CONTAINER_TARGET + "/"):
+        return container_path[len(CONTAINER_TARGET) + 1 :]
+    return container_path
+
+
+def _parse(raw: str) -> list[Finding]:
+    findings: list[Finding] = []
+    # Trivy may emit a single pretty-printed JSON object or NDJSON.
+    # Try single object first, then line-by-line NDJSON.
+    records: list[dict] = []
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            records.append(data)
+    except Exception:
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except Exception:
+                continue
+    for data in records:
+        for result in data.get("Results", []) if isinstance(data, dict) else []:
+            target = str(result.get("Target") or "")
+            for vuln in result.get("Vulnerabilities", []) or []:
+                findings.append(
+                    Finding(
+                        id=f"{vuln.get('VulnerabilityID')}:{target}",
+                        tool=TOOL,
+                        severity=_normalize_severity(vuln.get("Severity")),
+                        title=str(vuln.get("VulnerabilityID") or "Dependency vulnerability"),
+                        description=str(vuln.get("Title") or vuln.get("Description") or ""),
+                        file_path=_normalize_path(target),
+                        line=None,
+                        cwe=None,
+                        owasp_category=None,
+                        mitre_attack=MITRE_ATTACK,
+                        remediation=(
+                            f"Upgrade {vuln.get('PkgName')} from "
+                            f"{vuln.get('InstalledVersion')} to {vuln.get('FixedVersion') or 'a fixed version'}."
+                        ),
+                        raw_evidence=vuln,
+                    )
+                )
+    return findings
+
+
+def scan(target_path: str) -> list[Finding]:
+    """Run Trivy filesystem scan against ``target_path`` and return normalized findings."""
+    host_root = os.path.abspath(target_path)
+    try:
+        proc = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-v",
+                f"{host_root}:{CONTAINER_TARGET}",
+                "aquasec/trivy",
+                "fs",
+                "--quiet",
+                "--format",
+                "json",
+                CONTAINER_TARGET,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+    except Exception:
+        return []
+    return _parse(proc.stdout)

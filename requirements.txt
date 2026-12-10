@@ -1,0 +1,7 @@
+pydantic>=2.0,<3.0
+fastmcp
+pytest
+typer
+openpyxl
+python-docx
+reportlab
