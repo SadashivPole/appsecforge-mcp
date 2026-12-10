@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+*.db
+*.sarif
+*.pdf
+*.docx
+*.xlsx
+reports/
+
+# Track README but ignore generated markdown reports
+!README.md
