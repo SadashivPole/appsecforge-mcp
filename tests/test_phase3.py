@@ -91,3 +91,53 @@ def test_all_report_formats_generated(tmp_path):
         sarif = json.load(fh)
     assert sarif["version"] == "2.1.0"
     assert len(sarif["runs"][0]["results"]) == 3
+
+
+# --- Finding lifecycle tests ---
+
+def test_finding_lifecycle_status_update(tmp_path):
+    history.DB_PATH = str(tmp_path / "lifecycle.db")
+    history.init_db()
+    sid = history.new_scan_id()
+    findings = [
+        _finding("trivy", "HIGH", "Django old", "req.txt", 1, mitre="T1195"),
+    ]
+    history.record_scan(sid, "tests/dummy_vuln_app", findings)
+
+    # The finding was inserted; find its SQLite row id
+    scan_findings = history.get_scan(sid)
+    assert len(scan_findings) == 1
+    # Getting the row id requires querying the DB directly
+    import sqlite3
+    c = sqlite3.connect(history.DB_PATH)
+    cur = c.execute("SELECT id FROM findings WHERE scan_id=?", (sid,))
+    row = cur.fetchone()
+    c.close()
+    assert row is not None
+    finding_row_id = row[0]
+
+    # Default status is 'open'
+    assert history.get_finding_status(finding_row_id) == "open"
+
+    # Update to 'confirmed'
+    assert history.update_finding_status(finding_row_id, "confirmed") is True
+    assert history.get_finding_status(finding_row_id) == "confirmed"
+
+    # Update to 'false_positive'
+    assert history.update_finding_status(finding_row_id, "false_positive") is True
+    assert history.get_finding_status(finding_row_id) == "false_positive"
+
+    # Update to 'fixed'
+    assert history.update_finding_status(finding_row_id, "fixed") is True
+    assert history.get_finding_status(finding_row_id) == "fixed"
+
+    # Invalid status raises ValueError
+    try:
+        history.update_finding_status(finding_row_id, "bogus")
+        assert False, "Should have raised ValueError"
+    except ValueError:
+        pass
+
+    # Non-existent finding id returns False
+    assert history.update_finding_status(999999, "open") is False
+    assert history.get_finding_status(999999) is None

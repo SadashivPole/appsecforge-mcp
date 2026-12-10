@@ -156,6 +156,57 @@ See `tests/test_guardrails.py` for the verified behaviors.
 
 `.github/workflows/ci.yml` runs `pytest` on every push/PR via GitHub Actions.
 
+## v2.0 Enterprise Security Features
+
+### 1. IP Bypass Hardening (`app/guardrails/scope_policy.py`)
+
+DAST scope validation now uses `urllib.parse` + `ipaddress` + DNS resolution
+to defeat common bypass techniques:
+
+| Bypass technique | Example | Result |
+|-----------------|---------|--------|
+| DNS rebinding | `https://localhost.attacker.com` | `PolicyViolationError` |
+| Hex IP literal | `http://0x7f000001` | Parsed as 127.0.0.1 (loopback → allowed) |
+| Hex IP (non-loopback) | `http://0x08080808` | `PolicyViolationError` |
+| Octal IP literal | `http://017700000001` | Parsed as 127.0.0.1 (loopback → allowed) |
+| IPv4-mapped IPv6 | `http://[::ffff:127.0.0.1]` | ipv4_mapped → loopback (allowed) |
+| Non-loopback IP | `http://8.8.8.8` | `PolicyViolationError` |
+
+All bypass attempts are verified in `tests/test_guardrails.py`.
+
+### 2. SIEM-Ready MCP Audit Logging (`app/guardrails/audit_logger.py`)
+
+Every MCP tool call is logged as a structured NDJSON line to `audit.log`:
+
+```json
+{"timestamp":"2026-...","tool_name":"scan_secrets","target":"...","policy_decision":"ALLOWED","finding_count":3,"duration_ms":123.45}
+```
+
+Fields: `timestamp`, `tool_name`, `target`, `policy_decision` (`ALLOWED`/`BLOCKED`), `finding_count`, `duration_ms`.
+Secrets (AWS keys, GitHub tokens, high-entropy strings) are redacted via `[REDACTED]` before writing — credentials never reach the audit log.
+`*.log` is in `.gitignore`.
+
+### 3. CI/CD Policy Gate (`--fail-on` flag)
+
+```
+python -m app.cli scan <target> --formats md,sarif,pdf,docx,xlsx --fail-on HIGH
+```
+
+`--fail-on` accepts `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, or `NONE` (default).
+If any finding meets or exceeds the threshold, the CLI exits with code `1`,
+blocking vulnerable PRs in CI/CD pipelines.
+
+### 4. Finding Lifecycle Tracking (`app/db/history.py`)
+
+The SQLite `findings` table now includes a `status` column:
+`open` (default), `confirmed`, `false_positive`, `fixed`.
+
+```python
+from app.db import history
+history.update_finding_status(finding_id, "confirmed")
+history.get_finding_status(finding_id)  # -> "confirmed"
+```
+
 ## Zero-cost dependency list
 
 `pydantic`, `fastmcp`/`mcp`, `pytest`, `typer`, `click`, `openpyxl`,
