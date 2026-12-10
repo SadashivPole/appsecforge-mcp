@@ -1,7 +1,7 @@
 """Human CLI for AppSecForge-MCP (Phase 4).
 
 Usage:
-    python -m app.cli scan <target> --formats md,sarif,pdf,docx,xlsx
+    python -m app.cli scan <target> --formats md,sarif,pdf,docx,xlsx --fail-on HIGH
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from app.reporters import (
     docx_reporter, excel_reporter, markdown_reporter, pdf_reporter, sarif_reporter,
 )
 from app.scanners import deps_scanner, sast_scanner, secrets_scanner
+from app.schemas import Finding
 
 REPORTERS = {
     "md": markdown_reporter.generate,
@@ -27,6 +28,19 @@ REPORTERS = {
 REPORT_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "reports"))
 AUTHORIZED_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
+_SEVERITY_ORDER = {"INFO": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+
+
+def _fail_on_check(findings: list[Finding], threshold: str) -> int:
+    """Return exit code 1 if any finding meets/exceeds ``threshold``, else 0."""
+    if threshold == "NONE":
+        return 0
+    min_level = _SEVERITY_ORDER.get(threshold, 0)
+    for f in findings:
+        if _SEVERITY_ORDER.get(f.severity, 0) >= min_level:
+            return 1
+    return 0
+
 
 @click.group()
 def cli():
@@ -36,7 +50,14 @@ def cli():
 @cli.command()
 @click.argument("target")
 @click.option("--formats", default="md,sarif,pdf,docx,xlsx", show_default=True, help="Comma-separated report formats")
-def scan(target, formats):
+@click.option(
+    "--fail-on",
+    default="NONE",
+    type=click.Choice(["CRITICAL", "HIGH", "MEDIUM", "LOW", "NONE"], case_sensitive=False),
+    show_default=True,
+    help="Exit with code 1 if any finding meets or exceeds this severity.",
+)
+def scan(target, formats, fail_on):
     """Run secrets + SAST + dependency scans against TARGET and write reports."""
     target = os.path.abspath(target)
     try:
@@ -54,6 +75,13 @@ def scan(target, formats):
     history.record_scan(scan_id, target, findings)
     click.secho(f"Scan {scan_id}: {len(findings)} findings", fg="green")
 
+    exit_code = _fail_on_check(findings, fail_on.upper())
+    if exit_code == 1:
+        click.secho(
+            f"CI gate: findings at or above {fail_on} detected — exiting with code 1",
+            fg="red",
+        )
+
     os.makedirs(REPORT_DIR, exist_ok=True)
     for fmt in [f.strip() for f in formats.split(",") if f.strip()]:
         if fmt not in REPORTERS:
@@ -62,6 +90,8 @@ def scan(target, formats):
         out = os.path.join(REPORT_DIR, f"{scan_id}.{fmt}")
         REPORTERS[fmt](findings, out)
         click.secho(f"  wrote {out}", fg="cyan")
+
+    raise SystemExit(exit_code)
 
 
 if __name__ == "__main__":

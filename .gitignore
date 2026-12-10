@@ -10,3 +10,6 @@ reports/
 
 # Track README but ignore generated markdown reports
 !README.md
+
+# Audit logs (SIEM) - never commit
+*.log

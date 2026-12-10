@@ -10,6 +10,7 @@ import os
 import sqlite3
 import uuid
 from datetime import datetime, timezone
+from typing import Optional
 
 from app.schemas import Finding
 
@@ -41,6 +42,7 @@ def init_db() -> None:
         line INTEGER,
         cwe TEXT,
         mitre_attack TEXT,
+        status TEXT NOT NULL DEFAULT 'open',
         raw_evidence TEXT,
         FOREIGN KEY(scan_id) REFERENCES runs(scan_id)
     )"""
@@ -58,7 +60,7 @@ def record_scan(scan_id: str, target: str, findings: list[Finding]) -> None:
     )
     for f in findings:
         c.execute(
-            "INSERT INTO findings(scan_id, tool, severity, title, file_path, line, cwe, mitre_attack, raw_evidence) VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO findings(scan_id, tool, severity, title, file_path, line, cwe, mitre_attack, status, raw_evidence) VALUES (?,?,?,?,?,?,?,?,?,?)",
             (
                 scan_id,
                 f.tool,
@@ -68,6 +70,7 @@ def record_scan(scan_id: str, target: str, findings: list[Finding]) -> None:
                 f.line,
                 f.cwe,
                 f.mitre_attack,
+                "open",
                 json.dumps(f.raw_evidence, default=str),
             ),
         )
@@ -78,13 +81,13 @@ def record_scan(scan_id: str, target: str, findings: list[Finding]) -> None:
 def get_scan(scan_id: str) -> list[Finding]:
     c = _conn()
     cur = c.execute(
-        "SELECT tool,severity,title,file_path,line,cwe,mitre_attack,raw_evidence FROM findings WHERE scan_id=?",
+        "SELECT tool,severity,title,file_path,line,cwe,mitre_attack,status,raw_evidence FROM findings WHERE scan_id=?",
         (scan_id,),
     )
     rows = cur.fetchall()
     c.close()
     findings = []
-    for tool, severity, title, file_path, line, cwe, mitre, raw in rows:
+    for tool, severity, title, file_path, line, cwe, mitre, status, raw in rows:
         findings.append(
             Finding(
                 id=f"{scan_id}:{tool}:{title}",
@@ -102,6 +105,34 @@ def get_scan(scan_id: str) -> list[Finding]:
             )
         )
     return findings
+
+
+def update_finding_status(finding_id: int, status: str) -> bool:
+    """Update the ``status`` of a finding row by its SQLite ``id``.
+
+    Valid statuses: ``open``, ``confirmed``, ``false_positive``, ``fixed``.
+    Returns True if a row was updated, False otherwise.
+    """
+    valid = {"open", "confirmed", "false_positive", "fixed"}
+    if status not in valid:
+        raise ValueError(f"Invalid status: {status}. Must be one of {sorted(valid)}")
+    c = _conn()
+    cur = c.execute(
+        "UPDATE findings SET status=? WHERE id=?", (status, finding_id)
+    )
+    updated = cur.rowcount > 0
+    c.commit()
+    c.close()
+    return updated
+
+
+def get_finding_status(finding_id: int) -> Optional[str]:
+    """Return the current ``status`` of a finding, or None if not found."""
+    c = _conn()
+    cur = c.execute("SELECT status FROM findings WHERE id=?", (finding_id,))
+    row = cur.fetchone()
+    c.close()
+    return row[0] if row else None
 
 
 def list_scans() -> list[dict]:

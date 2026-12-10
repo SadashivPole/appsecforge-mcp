@@ -2,14 +2,16 @@
 
 Five guardrail-protected tools for any MCP client (Claude Desktop, Cursor,
 VS Code, custom agents). All vulnerability decisions are deterministic — no
-LLM is involved.
+LLM is involved. Every tool call is audit-logged to audit.log (NDJSON).
 """
 from __future__ import annotations
 
 import os
+import time
 
 from app.db import history
 from app.engine import correlator
+from app.guardrails.audit_logger import audit_call
 from app.guardrails.scope_policy import PolicyViolationError, validate_path, validate_url
 from app.reporters import (
     docx_reporter, excel_reporter, markdown_reporter, pdf_reporter, sarif_reporter,
@@ -43,47 +45,83 @@ def _findings_dicts(findings: list[Finding]) -> list[dict]:
     return [f.model_dump() for f in findings]
 
 
+def _audit(tool_name: str, start: float, decision: str, target: str, findings: list[Finding] | None = None) -> None:
+    duration_ms = (time.perf_counter() - start) * 1000
+    count = len(findings) if findings is not None else 0
+    audit_call(tool_name, target, decision, count, duration_ms)
+
+
 if _HAS_FASTMCP:
     mcp = FastMCP("AppSecForge-MCP")
 
     @mcp.tool
     def scan_secrets(target_path: str) -> list[dict]:
-        validate_path(AUTHORIZED_ROOT, target_path)
-        findings = correlator.correlate(secrets_scanner.scan(target_path))
-        _store(history.new_scan_id(), target_path, findings)
-        return _findings_dicts(findings)
+        start = time.perf_counter()
+        try:
+            validate_path(AUTHORIZED_ROOT, target_path)
+            findings = correlator.correlate(secrets_scanner.scan(target_path))
+            _store(history.new_scan_id(), target_path, findings)
+            _audit("scan_secrets", start, "ALLOWED", target_path, findings)
+            return _findings_dicts(findings)
+        except PolicyViolationError:
+            _audit("scan_secrets", start, "BLOCKED", target_path)
+            raise
 
     @mcp.tool
     def scan_code(target_path: str) -> list[dict]:
-        validate_path(AUTHORIZED_ROOT, target_path)
-        findings = correlator.correlate(sast_scanner.scan(target_path))
-        _store(history.new_scan_id(), target_path, findings)
-        return _findings_dicts(findings)
+        start = time.perf_counter()
+        try:
+            validate_path(AUTHORIZED_ROOT, target_path)
+            findings = correlator.correlate(sast_scanner.scan(target_path))
+            _store(history.new_scan_id(), target_path, findings)
+            _audit("scan_code", start, "ALLOWED", target_path, findings)
+            return _findings_dicts(findings)
+        except PolicyViolationError:
+            _audit("scan_code", start, "BLOCKED", target_path)
+            raise
 
     @mcp.tool
     def scan_dependencies(target_path: str) -> list[dict]:
-        validate_path(AUTHORIZED_ROOT, target_path)
-        findings = correlator.correlate(deps_scanner.scan(target_path))
-        _store(history.new_scan_id(), target_path, findings)
-        return _findings_dicts(findings)
+        start = time.perf_counter()
+        try:
+            validate_path(AUTHORIZED_ROOT, target_path)
+            findings = correlator.correlate(deps_scanner.scan(target_path))
+            _store(history.new_scan_id(), target_path, findings)
+            _audit("scan_dependencies", start, "ALLOWED", target_path, findings)
+            return _findings_dicts(findings)
+        except PolicyViolationError:
+            _audit("scan_dependencies", start, "BLOCKED", target_path)
+            raise
 
     @mcp.tool
     def scan_web_local(url: str) -> list[dict]:
-        validate_url(url)  # localhost-only; raises PolicyViolationError otherwise
-        findings = correlator.correlate(dast_scanner.scan(url))
-        _store(history.new_scan_id(), url, findings)
-        return _findings_dicts(findings)
+        start = time.perf_counter()
+        try:
+            validate_url(url)  # localhost-only; raises PolicyViolationError otherwise
+            findings = correlator.correlate(dast_scanner.scan(url))
+            _store(history.new_scan_id(), url, findings)
+            _audit("scan_web_local", start, "ALLOWED", url, findings)
+            return _findings_dicts(findings)
+        except PolicyViolationError:
+            _audit("scan_web_local", start, "BLOCKED", url)
+            raise
 
     @mcp.tool
     def generate_report(scan_id: str, output_format: str = "md") -> str:
-        os.makedirs(REPORT_DIR, exist_ok=True)
-        fmt = output_format.lower()
-        if fmt not in REPORTERS:
-            raise ValueError(f"Unsupported format: {output_format}")
-        findings = history.get_scan(scan_id)
-        out = os.path.join(REPORT_DIR, f"{scan_id}.{fmt}")
-        REPORTERS[fmt](findings, out)
-        return out
+        start = time.perf_counter()
+        try:
+            os.makedirs(REPORT_DIR, exist_ok=True)
+            fmt = output_format.lower()
+            if fmt not in REPORTERS:
+                raise ValueError(f"Unsupported format: {output_format}")
+            findings = history.get_scan(scan_id)
+            out = os.path.join(REPORT_DIR, f"{scan_id}.{fmt}")
+            REPORTERS[fmt](findings, out)
+            _audit("generate_report", start, "ALLOWED", scan_id, findings)
+            return out
+        except PolicyViolationError:
+            _audit("generate_report", start, "BLOCKED", scan_id)
+            raise
 
 else:  # pragma: no cover - fallback stub when fastmcp is absent
     class mcp:  # type: ignore[no-redef]
