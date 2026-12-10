@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
+from app.guardrails.scope_policy import PolicyViolationError
 from app.schemas import Finding
 
 DB_PATH = "D:/projects/appsecforge-mcp/appsecforge.db"
@@ -52,6 +54,10 @@ def init_db() -> None:
 
 
 def record_scan(scan_id: str, target: str, findings: list[Finding]) -> None:
+    # Validate scan_id at insert time (defense in depth against second-order
+    # path traversal via stored scan_id values in generate_report).
+    if not re.match(r"^[a-zA-Z0-9_-]+$", scan_id):
+        raise PolicyViolationError(f"Invalid scan_id (traversal attempt): {scan_id}")
     init_db()
     c = _conn()
     c.execute(

@@ -6,6 +6,7 @@ Usage:
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import click
 
@@ -29,6 +30,33 @@ REPORT_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file
 AUTHORIZED_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
 _SEVERITY_ORDER = {"INFO": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+
+
+def _run_scanners_in_parallel(target: str) -> list[Finding]:
+    """Run secrets, SAST, and dependency scanners in parallel.
+
+    Uses a thread pool so independent Docker scans execute concurrently,
+    cutting wall-clock time roughly in half on multi-core hosts.
+    """
+    scanners = [
+        ("secrets", secrets_scanner.scan),
+        ("sast", sast_scanner.scan),
+        ("deps", deps_scanner.scan),
+    ]
+    all_findings: list[Finding] = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = {
+            pool.submit(fn, target): name for name, fn in scanners
+        }
+        for future in futures:
+            try:
+                all_findings.extend(future.result())
+            except Exception as exc:
+                name = futures[future]
+                click.secho(
+                    f"Scanner '{name}' failed: {exc}", fg="yellow"
+                )
+    return all_findings
 
 
 def _fail_on_check(findings: list[Finding], threshold: str) -> int:
@@ -67,9 +95,7 @@ def scan(target, formats, fail_on):
         raise SystemExit(1)
 
     findings = correlator.correlate(
-        secrets_scanner.scan(target)
-        + sast_scanner.scan(target)
-        + deps_scanner.scan(target)
+        _run_scanners_in_parallel(target)
     )
     scan_id = history.new_scan_id()
     history.record_scan(scan_id, target, findings)

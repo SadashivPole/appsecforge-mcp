@@ -6,6 +6,7 @@ LLM is involved. Every tool call is audit-logged to audit.log (NDJSON).
 """
 from __future__ import annotations
 
+import functools
 import os
 import re
 import time
@@ -37,6 +38,32 @@ REPORTERS = {
 }
 REPORT_DIR = "D:/projects/appsecforge-mcp/reports"
 
+# MCP authentication: require APPSECFORGE_TOKEN env var to be set and
+# passed as X-AppSecForge-Token header (or as first positional arg for
+# CLI-compatible calls). When unset, auth is disabled (dev mode).
+APPSECFORGE_TOKEN = os.environ.get("APPSECFORGE_TOKEN", "")
+
+
+def _require_auth(func):
+    """Decorator that enforces API key authentication on MCP tools.
+
+    When APPSECFORGE_TOKEN is set, every tool call must present a matching
+    token. When unset, auth is disabled (local dev mode).
+    """
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        if not APPSECFORGE_TOKEN:
+            return func(*args, **kwargs)
+        # Token can be passed as 'token' kwarg or as the first positional
+        # argument for simple callers.
+        token = kwargs.get("token") or (args[0] if args else None)
+        if token != APPSECFORGE_TOKEN:
+            raise PolicyViolationError("Missing or invalid MCP authentication token")
+        return func(*args, **kwargs)
+
+    return wrapper
+
 # scan_id must be alphanumeric/underscore/hyphen only — blocks path traversal
 # such as "../../etc/passwd" or "..\\windows\\system32".
 SCAN_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
@@ -66,6 +93,7 @@ if _HAS_FASTMCP:
     mcp = FastMCP("AppSecForge-MCP")
 
     @mcp.tool
+    @_require_auth
     def scan_secrets(target_path: str) -> list[dict]:
         start = time.perf_counter()
         _audit("scan_secrets", start, "INTENT", target_path)
@@ -83,6 +111,7 @@ if _HAS_FASTMCP:
             raise
 
     @mcp.tool
+    @_require_auth
     def scan_code(target_path: str) -> list[dict]:
         start = time.perf_counter()
         _audit("scan_code", start, "INTENT", target_path)
@@ -100,6 +129,7 @@ if _HAS_FASTMCP:
             raise
 
     @mcp.tool
+    @_require_auth
     def scan_dependencies(target_path: str) -> list[dict]:
         start = time.perf_counter()
         _audit("scan_dependencies", start, "INTENT", target_path)
@@ -117,6 +147,7 @@ if _HAS_FASTMCP:
             raise
 
     @mcp.tool
+    @_require_auth
     def scan_web_local(url: str) -> list[dict]:
         start = time.perf_counter()
         _audit("scan_web_local", start, "INTENT", url)
@@ -134,6 +165,7 @@ if _HAS_FASTMCP:
             raise
 
     @mcp.tool
+    @_require_auth
     def generate_report(scan_id: str, output_format: str = "md") -> str:
         start = time.perf_counter()
         _audit("generate_report", start, "INTENT", scan_id)

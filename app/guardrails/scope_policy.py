@@ -59,6 +59,20 @@ def _parse_ip_literal(host: str):
     return None
 
 
+def _resolve_with_timeout(host: str, timeout: float = 5.0):
+    """Resolve a hostname with a hard timeout.
+
+    Prevents an unresponsive or attacker-controlled hostname from hanging
+    the scanner / MCP server indefinitely.
+    """
+    old_timeout = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(timeout)
+    try:
+        return socket.getaddrinfo(host, None)
+    finally:
+        socket.setdefaulttimeout(old_timeout)
+
+
 def _is_loopback(host: str) -> bool:
     """Return True if ``host`` resolves to a loopback address."""
     ip = _parse_ip_literal(host)
@@ -109,8 +123,8 @@ def validate_url(url: str) -> str:
 
     # DNS resolution for other hostnames - fail closed
     try:
-        infos = socket.getaddrinfo(host, None)
-    except (socket.gaierror, OSError):
+        infos = _resolve_with_timeout(host)
+    except (socket.gaierror, OSError, OSError):
         raise PolicyViolationError(f"External scan target blocked: {url}")
 
     for info in infos:
@@ -130,11 +144,11 @@ def validate_path(authorized_root: str, file_path: str) -> str:
 
     Blocks ``../`` traversal and any symlink/absolute escape outside root.
     """
-    root = os.path.abspath(authorized_root)
+    root = os.path.realpath(os.path.abspath(authorized_root))
     # Reject any literal traversal attempt up front.
     if ".." in file_path.replace("\\", "/").split("/"):
         raise PolicyViolationError(f"Path traversal blocked: {file_path}")
-    target = os.path.abspath(os.path.join(root, file_path))
+    target = os.path.realpath(os.path.abspath(os.path.join(root, file_path)))
     try:
         if os.path.commonpath([root, target]) != root:
             raise PolicyViolationError(f"Path escapes authorized root: {file_path}")

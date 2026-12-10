@@ -10,11 +10,10 @@ Image pinned to digest for supply-chain integrity (no `:latest`).
 """
 from __future__ import annotations
 
-import json
 import os
-import subprocess
 from typing import Any
 
+from app.scanners.base import ScannerError, _parse_json_output, _run_docker
 from app.schemas import Finding, Severity
 
 TOOL = "trufflehog"
@@ -58,14 +57,7 @@ def _normalize_path(container_path: str) -> str:
 
 def _parse(raw: str) -> list[Finding]:
     findings: list[Finding] = []
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            ev = json.loads(line)
-        except Exception:
-            continue
+    for ev in _parse_json_output(raw):
         fs = _filesystem(ev)
         cpath = str(fs.get("file") or "")
         findings.append(
@@ -90,23 +82,18 @@ def _parse(raw: str) -> list[Finding]:
 def scan(target_path: str) -> list[Finding]:
     """Run TruffleHog against ``target_path`` and return normalized findings."""
     host_root = os.path.abspath(target_path)
-    try:
-        proc = subprocess.run(
-            [
-                "docker",
-                "run",
-                "--rm",
-                "-v",
-                f"{host_root}:{CONTAINER_TARGET}",
-                TRUFFLEHOG_IMAGE,
-                "filesystem",
-                "--json",
-                CONTAINER_TARGET,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-    except Exception:
-        return []
-    return _parse(proc.stdout)
+    stdout = _run_docker(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "-v",
+            f"{host_root}:{CONTAINER_TARGET}",
+            TRUFFLEHOG_IMAGE,
+            "filesystem",
+            "--json",
+            CONTAINER_TARGET,
+        ],
+        timeout=300,
+    )
+    return _parse(stdout)

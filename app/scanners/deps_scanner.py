@@ -9,11 +9,10 @@ Image pinned to digest for supply-chain integrity (no `:latest`).
 """
 from __future__ import annotations
 
-import json
 import os
-import subprocess
 from typing import Any
 
+from app.scanners.base import ScannerError, _parse_json_output, _run_docker
 from app.schemas import Finding, Severity
 
 TOOL = "trivy"
@@ -47,21 +46,7 @@ def _parse(raw: str) -> list[Finding]:
     findings: list[Finding] = []
     # Trivy may emit a single pretty-printed JSON object or NDJSON.
     # Try single object first, then line-by-line NDJSON.
-    records: list[dict] = []
-    try:
-        data = json.loads(raw)
-        if isinstance(data, dict):
-            records.append(data)
-    except Exception:
-        for line in raw.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                records.append(json.loads(line))
-            except Exception:
-                continue
-    for data in records:
+    for data in _parse_json_output(raw):
         for result in data.get("Results", []) if isinstance(data, dict) else []:
             target = str(result.get("Target") or "")
             for vuln in result.get("Vulnerabilities", []) or []:
@@ -90,25 +75,20 @@ def _parse(raw: str) -> list[Finding]:
 def scan(target_path: str) -> list[Finding]:
     """Run Trivy filesystem scan against ``target_path`` and return normalized findings."""
     host_root = os.path.abspath(target_path)
-    try:
-        proc = subprocess.run(
-            [
-                "docker",
-                "run",
-                "--rm",
-                "-v",
-                f"{host_root}:{CONTAINER_TARGET}",
-                TRIVY_IMAGE,
-                "fs",
-                "--quiet",
-                "--format",
-                "json",
-                CONTAINER_TARGET,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=600,
-        )
-    except Exception:
-        return []
-    return _parse(proc.stdout)
+    stdout = _run_docker(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "-v",
+            f"{host_root}:{CONTAINER_TARGET}",
+            TRIVY_IMAGE,
+            "fs",
+            "--quiet",
+            "--format",
+            "json",
+            CONTAINER_TARGET,
+        ],
+        timeout=600,
+    )
+    return _parse(stdout)
