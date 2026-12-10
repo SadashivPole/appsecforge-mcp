@@ -128,3 +128,16 @@ def test_malformed_input_ignored():
     assert sast_scanner._parse("") == []
     assert deps_scanner._parse("garbage") == []
     assert dast_scanner._parse("{") == []
+
+
+# --- Docker image pinning tests ---
+
+def test_no_latest_images():
+    """Every scanner must use a pinned image (no :latest)."""
+    for mod in (secrets_scanner, sast_scanner, deps_scanner, dast_scanner):
+        image = getattr(mod, f"{mod.TOOL.upper()}_IMAGE", None)
+        assert image is not None, f"{mod.__name__} missing pinned image constant"
+        assert ":latest" not in image, f"{mod.__name__} uses unpinned :latest: {image}"
+        assert "@sha256:" in image or ":" in image.split("/")[-1].split("@")[-1], \
+            f"{mod.__name__} image not pinned: {image}"
+

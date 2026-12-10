@@ -8,6 +8,8 @@ to ``host.docker.internal`` so the ZAP container can reach the host.
 
 ZAP baseline JSON is written to a temp file mounted into the container
 (``zap-baseline.py -J -`` stdout output is not supported by this image).
+
+Image pinned to digest for supply-chain integrity (no `:latest`).
 """
 from __future__ import annotations
 
@@ -22,6 +24,8 @@ from app.schemas import Finding, Severity
 
 TOOL = "zap"
 MITRE_ATTACK = "T1190"
+# Pinned to verified local digest (version tag not reliably determinable).
+ZAP_IMAGE = "zaproxy/zap-stable@sha256:9624669db72f54d86c4b46a7064518bd9bf79d8c61a4c31befa9923489f328af"
 
 _RISK_MAP = {
     "high": "CRITICAL",
@@ -86,7 +90,7 @@ def scan(target_url: str) -> list[Finding]:
                     "--rm",
                     "-v",
                     f"{td}:/zap/wrk",
-                    "zaproxy/zap-stable",
+                    ZAP_IMAGE,
                     "zap-baseline.py",
                     "--autooff",
                     "-t",

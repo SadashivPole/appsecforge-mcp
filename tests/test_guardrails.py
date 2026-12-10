@@ -177,3 +177,57 @@ def test_audit_logger_logs_blocked(tmp_path):
     entry = json.loads(content.strip().splitlines()[0])
     assert entry["policy_decision"] == "BLOCKED"
     assert entry["finding_count"] == 0
+
+
+# --- scan_id path traversal tests ---
+
+def test_scan_id_valid_accepted():
+    from app.mcp_server import _validate_scan_id
+
+    _validate_scan_id("abc123")
+    _validate_scan_id("550e8400-e29b-41d4-a716-446655440000")
+    _validate_scan_id("my_scan_1")
+    _validate_scan_id("scan-42")
+
+
+def test_scan_id_traversal_blocked():
+    from app.mcp_server import _validate_scan_id, PolicyViolationError
+
+    with pytest.raises(PolicyViolationError):
+        _validate_scan_id("../../etc/passwd")
+    with pytest.raises(PolicyViolationError):
+        _validate_scan_id("..\\windows\\system32")
+    with pytest.raises(PolicyViolationError):
+        _validate_scan_id("../reports/evil.md")
+    with pytest.raises(PolicyViolationError):
+        _validate_scan_id("")
+    with pytest.raises(PolicyViolationError):
+        _validate_scan_id("scan; rm -rf /")
+
+
+# --- crash still logs INTENT + ERROR ---
+
+def test_crash_logs_intent_and_error(tmp_path, monkeypatch):
+    from app.mcp_server import scan_web_local, _audit
+    import app.scanners.dast_scanner as ds
+
+    log_path = str(tmp_path / "audit.log")
+    import app.guardrails.audit_logger as al
+    al.AUDIT_LOG_PATH = log_path
+    al.audit_logger = al.AuditLogger(log_path)
+
+    # Make the scanner crash
+    orig_scan = ds.scan
+    ds.scan = lambda url: (_ for _ in ()).throw(RuntimeError("ZAP daemon died"))
+
+    try:
+        with pytest.raises(RuntimeError):
+            scan_web_local("http://localhost:3000")
+    finally:
+        ds.scan = orig_scan
+
+    lines = open(log_path, encoding="utf-8").read().strip().splitlines()
+    decisions = [json.loads(l)["policy_decision"] for l in lines]
+    assert "INTENT" in decisions, f"INTENT missing from {decisions}"
+    assert "ERROR" in decisions, f"ERROR missing from {decisions}"
+
