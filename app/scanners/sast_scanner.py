@@ -4,6 +4,8 @@ Maps findings to OWASP Top 10 / CWE from Semgrep rule metadata.
 
 Windows Docker path-mounting: the host target directory is bind-mounted into
 the container at ``/target`` so Semgrep can scan it.
+
+Image pinned to digest for supply-chain integrity (no `:latest`).
 """
 from __future__ import annotations
 
@@ -16,6 +18,8 @@ from app.schemas import Finding, Severity
 
 TOOL = "semgrep"
 CONTAINER_TARGET = "/target"
+# Pinned to semgrep 1.186.0 (verified locally via docker inspect digest).
+SEMGREP_IMAGE = "returntocorp/semgrep@sha256:6e1b04340e60e910fbb4ddbf3c857ab0918f064417ad5ac530014ccb3cf8c8f1"
 
 _SEVERITY_MAP = {"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW"}
 
@@ -102,7 +106,7 @@ def scan(target_path: str) -> list[Finding]:
                 "--rm",
                 "-v",
                 f"{host_root}:{CONTAINER_TARGET}",
-                "returntocorp/semgrep",
+                SEMGREP_IMAGE,
                 "semgrep",
                 "--json",
                 "--config",

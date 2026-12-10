@@ -5,6 +5,8 @@ Maps every finding to MITRE ATT&CK T1552 (Unsecured Credentials).
 Windows Docker path-mounting: the host target directory is bind-mounted into
 the container at ``/target`` so the Linux filesystem scanner can read it.
 Finding ``file_path`` values are normalized back to host-relative paths.
+
+Image pinned to digest for supply-chain integrity (no `:latest`).
 """
 from __future__ import annotations
 
@@ -18,6 +20,8 @@ from app.schemas import Finding, Severity
 TOOL = "trufflehog"
 MITRE_ATTACK = "T1552"
 CONTAINER_TARGET = "/target"
+# Pinned to trufflehog 3.100.1 (verified locally via docker inspect digest).
+TRUFFLEHOG_IMAGE = "trufflesecurity/trufflehog@sha256:9c7a8325d43a4af2960d3f21d61a08981d8a1bf0542e007efa2e47097e386452"
 
 _SEVERITY_MAP = {
     "CRITICAL": "CRITICAL",
@@ -94,7 +98,7 @@ def scan(target_path: str) -> list[Finding]:
                 "--rm",
                 "-v",
                 f"{host_root}:{CONTAINER_TARGET}",
-                "trufflesecurity/trufflehog",
+                TRUFFLEHOG_IMAGE,
                 "filesystem",
                 "--json",
                 CONTAINER_TARGET,

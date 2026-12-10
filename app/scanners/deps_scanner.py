@@ -4,6 +4,8 @@ Maps every finding to MITRE ATT&CK T1195 (Supply Chain Compromise).
 
 Windows Docker path-mounting: the host target directory is bind-mounted into
 the container at ``/target`` so Trivy can scan it.
+
+Image pinned to digest for supply-chain integrity (no `:latest`).
 """
 from __future__ import annotations
 
@@ -17,6 +19,8 @@ from app.schemas import Finding, Severity
 TOOL = "trivy"
 MITRE_ATTACK = "T1195"
 CONTAINER_TARGET = "/target"
+# Pinned to trivy 0.76.2 (verified locally via docker inspect digest).
+TRIVY_IMAGE = "aquasec/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"
 
 _SEVERITY_MAP = {
     "CRITICAL": "CRITICAL",
@@ -94,7 +98,7 @@ def scan(target_path: str) -> list[Finding]:
                 "--rm",
                 "-v",
                 f"{host_root}:{CONTAINER_TARGET}",
-                "aquasec/trivy",
+                TRIVY_IMAGE,
                 "fs",
                 "--quiet",
                 "--format",
