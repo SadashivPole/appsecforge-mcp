@@ -383,3 +383,151 @@ def test_apply_confirmations():
     assert "confirmation_reason" in confirmed[0].raw_evidence
     assert "confirmation_evidence" in confirmed[0].raw_evidence
 
+
+# --- Verification engine tests ---
+
+def test_verify_dependency_resolved(tmp_path, monkeypatch):
+    """Trivy dependency that is no longer present is resolved."""
+    from app.confirmation.verifier import verify_finding
+    from app.schemas import Finding
+
+    f = Finding(
+        id="dep-1",
+        tool="trivy",
+        severity="HIGH",
+        title="CVE-2023-1234",
+        description="test",
+        file_path="requirements.txt",
+        line=None,
+        cwe=None,
+        mitre_attack=None,
+        remediation="upgrade",
+        raw_evidence={"PkgName": "django", "InstalledVersion": "1.11.0"},
+    )
+
+    # Monkeypatch deps_scanner.scan to return empty (no vulns found)
+    import app.scanners.deps_scanner as ds
+    orig = ds.scan
+    ds.scan = lambda t: []
+    try:
+        result = verify_finding(f, "tests/dummy_vuln_app")
+    finally:
+        ds.scan = orig
+
+    assert result.status == "resolved"
+    assert "no longer present" in result.reason
+
+
+def test_verify_dependency_still_present(tmp_path, monkeypatch):
+    """Trivy dependency that is still present is still_present."""
+    from app.confirmation.verifier import verify_finding
+    from app.schemas import Finding
+
+    f = Finding(
+        id="dep-1",
+        tool="trivy",
+        severity="HIGH",
+        title="CVE-2023-1234",
+        description="test",
+        file_path="requirements.txt",
+        line=None,
+        cwe=None,
+        mitre_attack=None,
+        remediation="upgrade",
+        raw_evidence={"PkgName": "django", "InstalledVersion": "1.11.0"},
+    )
+
+    import app.scanners.deps_scanner as ds
+    orig = ds.scan
+    ds.scan = lambda t: [f]  # Same finding still present
+    try:
+        result = verify_finding(f, "tests/dummy_vuln_app")
+    finally:
+        ds.scan = orig
+
+    assert result.status == "still_present"
+    assert "still present" in result.reason
+
+
+def test_verify_sql_injection_non_http():
+    """SQL injection against non-HTTP target is cannot_verify."""
+    from app.confirmation.verifier import verify_finding
+    from app.schemas import Finding
+
+    f = Finding(
+        id="sqli-1",
+        tool="semgrep",
+        severity="HIGH",
+        title="SQL Injection",
+        description="test",
+        file_path="/etc/passwd",
+        line=1,
+        cwe="CWE-89",
+        mitre_attack=None,
+        remediation="fix",
+        raw_evidence={},
+    )
+    result = verify_finding(f, "/etc/passwd")
+    assert result.status == "cannot_verify"
+
+
+def test_verify_finding_in_db(tmp_path, monkeypatch):
+    """verify_finding_in_db updates status in database."""
+    from app.db import history
+    from app.schemas import Finding
+
+    history.DB_PATH = str(tmp_path / "verify_test.db")
+    history.init_db()
+
+    sid = history.new_scan_id()
+    findings = [
+        Finding(
+            id="dep-1",
+            tool="trivy",
+            severity="HIGH",
+            title="CVE-2023-1234",
+            description="test",
+            file_path="requirements.txt",
+            line=None,
+            cwe=None,
+            mitre_attack=None,
+            remediation="upgrade",
+            raw_evidence={"PkgName": "django", "InstalledVersion": "1.11.0"},
+        ),
+    ]
+    history.record_scan(sid, "tests/dummy_vuln_app", findings)
+
+    # Get the finding row id
+    import sqlite3
+    c = sqlite3.connect(history.DB_PATH)
+    cur = c.execute("SELECT id FROM findings WHERE scan_id=?", (sid,))
+    row = cur.fetchone()
+    c.close()
+    finding_id = row[0]
+
+    import app.scanners.deps_scanner as ds
+    orig = ds.scan
+    ds.scan = lambda t: []  # No vulns - resolved
+    try:
+        result = history.verify_finding_in_db(finding_id, "tests/dummy_vuln_app")
+    finally:
+        ds.scan = orig
+
+    assert result["new_status"] == "resolved"
+    assert result["previous_status"] == "open"
+    assert result["verification_status"] == "resolved"
+
+    # Verify status persisted
+    assert history.get_finding_status(finding_id) == "resolved"
+
+
+def test_verify_finding_in_db_not_found(tmp_path):
+    """verify_finding_in_db returns error for non-existent finding."""
+    from app.db import history
+
+    history.DB_PATH = str(tmp_path / "verify_notfound.db")
+    history.init_db()
+
+    result = history.verify_finding_in_db(99999, "tests/dummy_vuln_app")
+    assert "error" in result
+

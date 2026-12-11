@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import click
 
+from app.confirmation.confirmer import confirm_findings, apply_confirmations, CONFIRMED, FALSE_POSITIVE, UNCONFIRMED
 from app.db import history
 from app.engine import correlator
 from app.guardrails.scope_policy import PolicyViolationError, validate_path
@@ -200,3 +201,40 @@ def confirm(scan_id: str):
 
 if __name__ == "__main__":
     cli()
+
+
+@cli.command()
+@click.argument("scan_id")
+@click.argument("finding_id", type=int)
+@click.option(
+    "--target",
+    required=True,
+    help="Target path or URL to re-scan for verification.",
+)
+def verify(scan_id: str, finding_id: int, target: str):
+    """Verify a finding by re-scanning TARGET and update its status."""
+    import re
+
+    if not re.match(r"^[a-zA-Z0-9_-]+$", scan_id):
+        click.secho(f"Invalid scan_id (traversal attempt): {scan_id}", fg="red")
+        raise SystemExit(1)
+
+    result = history.verify_finding_in_db(finding_id, target)
+
+    if "error" in result:
+        click.secho(result["error"], fg="red")
+        raise SystemExit(1)
+
+    status = result["new_status"]
+    status_color = "green" if status == "resolved" else ("yellow" if status == "still_present" else "blue")
+
+    click.secho(f"Verification complete for finding {finding_id}", fg="green")
+    click.secho(f"  Previous status: {result['previous_status']}", fg="cyan")
+    click.secho(f"  New status: {status}", fg=status_color)
+    click.secho(f"  Verification: {result['verification_status']}", fg="cyan")
+    click.secho(f"  Reason: {result['reason']}", fg="white")
+
+    if result["evidence"]:
+        click.secho(f"  Evidence:", fg="cyan")
+        for k, v in result["evidence"].items():
+            click.secho(f"    {k}: {v}", fg="white")
