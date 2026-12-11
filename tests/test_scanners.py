@@ -238,3 +238,148 @@ def test_sbom_reporter_cyclonedx_with_findings(tmp_path):
     assert len(doc["vulnerabilities"]) == 1
     assert doc["vulnerabilities"][0]["id"] == "CVE-2023-1234"
 
+
+# --- Confirmation engine tests ---
+
+def test_confirm_sql_injection_http_endpoint():
+    """SQL injection against a non-HTTP target is unconfirmed."""
+    from app.confirmation.confirmer import confirm_sql_injection
+    from app.schemas import Finding
+
+    f = Finding(
+        id="test-1",
+        tool="semgrep",
+        severity="HIGH",
+        title="SQL Injection",
+        description="test",
+        file_path="/etc/passwd",
+        line=1,
+        cwe="CWE-89",
+        mitre_attack=None,
+        remediation="fix",
+        raw_evidence={},
+    )
+    result = confirm_sql_injection(f)
+    assert result.status == "unconfirmed"
+    assert "not an HTTP endpoint" in result.reason
+
+
+def test_confirm_dependency_auto_confirmed():
+    """Trivy dependency findings are auto-confirmed."""
+    from app.confirmation.confirmer import confirm_dependency
+    from app.schemas import Finding
+
+    f = Finding(
+        id="test-2",
+        tool="trivy",
+        severity="HIGH",
+        title="CVE-2023-1234",
+        description="test",
+        file_path="requirements.txt",
+        line=None,
+        cwe=None,
+        mitre_attack=None,
+        remediation="upgrade",
+        raw_evidence={
+            "PkgName": "django",
+            "InstalledVersion": "1.11.0",
+        },
+    )
+    result = confirm_dependency(f)
+    assert result.status == "confirmed"
+    assert "Trivy detected" in result.reason
+
+
+def test_confirm_github_token_no_token():
+    """GitHub token confirmation with no token is unconfirmed."""
+    from app.confirmation.confirmer import confirm_github_token
+    from app.schemas import Finding
+
+    f = Finding(
+        id="test-3",
+        tool="trufflehog",
+        severity="HIGH",
+        title="GitHub token",
+        description="test",
+        file_path="config.py",
+        line=1,
+        cwe=None,
+        mitre_attack=None,
+        remediation="rotate",
+        raw_evidence={},
+    )
+    result = confirm_github_token(f)
+    assert result.status == "unconfirmed"
+    assert "no GitHub token" in result.reason
+
+
+def test_confirm_findings_dispatch():
+    """confirm_findings dispatches to the right strategy."""
+    from app.confirmation.confirmer import confirm_findings
+    from app.schemas import Finding
+
+    findings = [
+        Finding(
+            id="dep-1",
+            tool="trivy",
+            severity="HIGH",
+            title="CVE-2023-1234",
+            description="test",
+            file_path="requirements.txt",
+            line=None,
+            cwe=None,
+            mitre_attack=None,
+            remediation="upgrade",
+            raw_evidence={"PkgName": "django", "InstalledVersion": "1.11.0"},
+        ),
+        Finding(
+            id="sqli-1",
+            tool="semgrep",
+            severity="HIGH",
+            title="SQL Injection",
+            description="test",
+            file_path="/etc/passwd",
+            line=1,
+            cwe="CWE-89",
+            mitre_attack=None,
+            remediation="fix",
+            raw_evidence={},
+        ),
+    ]
+    results = confirm_findings(findings)
+    assert len(results) == 2
+
+    dep_result = results[0][1]
+    assert dep_result.status == "confirmed"
+
+    sqli_result = results[1][1]
+    assert sqli_result.status == "unconfirmed"
+
+
+def test_apply_confirmations():
+    """apply_confirmations merges confirmation results into findings."""
+    from app.confirmation.confirmer import confirm_findings, apply_confirmations
+    from app.schemas import Finding
+
+    findings = [
+        Finding(
+            id="test-1",
+            tool="trivy",
+            severity="HIGH",
+            title="CVE-2023-1234",
+            description="test",
+            file_path="requirements.txt",
+            line=None,
+            cwe=None,
+            mitre_attack=None,
+            remediation="upgrade",
+            raw_evidence={"PkgName": "django", "InstalledVersion": "1.11.0"},
+        ),
+    ]
+    results = confirm_findings(findings)
+    confirmed = apply_confirmations(findings, [r for _, r in results])
+
+    assert confirmed[0].raw_evidence["confirmation_status"] == "confirmed"
+    assert "confirmation_reason" in confirmed[0].raw_evidence
+    assert "confirmation_evidence" in confirmed[0].raw_evidence
+

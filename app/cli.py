@@ -19,6 +19,7 @@ from app.reporters import (
 )
 from app.scanners import deps_scanner, sast_scanner, secrets_scanner
 from app.schemas import Finding
+from app.confirmation.confirmer import confirm_findings, apply_confirmations, CONFIRMED, FALSE_POSITIVE, UNCONFIRMED
 
 REPORTERS = {
     "md": markdown_reporter.generate,
@@ -160,6 +161,41 @@ def sbom_cmd(target, format):
 
     click.secho(f"SBOM {format}: {scan_id}", fg="green")
     click.secho(f"  wrote {out}", fg="cyan")
+
+
+@cli.command()
+@click.argument("scan_id")
+def confirm(scan_id: str):
+    """Confirm findings for a scan and update their status."""
+    import re
+
+    if not re.match(r"^[a-zA-Z0-9_-]+$", scan_id):
+        click.secho(f"Invalid scan_id (traversal attempt): {scan_id}", fg="red")
+        raise SystemExit(1)
+
+    findings = history.get_scan(scan_id)
+    if not findings:
+        click.secho(f"No findings found for scan {scan_id}", fg="yellow")
+        raise SystemExit(1)
+
+    results = confirm_findings(findings)
+    confirmed_findings = apply_confirmations(findings, results)
+
+    confirmed_count = sum(1 for _, r in results if r.status == CONFIRMED)
+    false_positive_count = sum(1 for _, r in results if r.status == FALSE_POSITIVE)
+    unconfirmed_count = sum(1 for _, r in results if r.status == UNCONFIRMED)
+
+    click.secho(f"Confirmation complete for scan {scan_id}", fg="green")
+    click.secho(f"  Confirmed: {confirmed_count}", fg="green")
+    click.secho(f"  False positives: {false_positive_count}", fg="yellow")
+    click.secho(f"  Unconfirmed: {unconfirmed_count}", fg="blue")
+
+    for f, r in results:
+        status_color = "green" if r.status == CONFIRMED else ("red" if r.status == FALSE_POSITIVE else "blue")
+        click.secho(
+            f"  [{r.status.upper():13}] {f.title[:60]:60} [{f.file_path}:{f.line}]",
+            fg=status_color,
+        )
 
 
 if __name__ == "__main__":
