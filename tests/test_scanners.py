@@ -169,3 +169,72 @@ def test_parse_json_output_handles_ndjson():
     assert _parse_json_output("") == []
     assert _parse_json_output("not json\n{broken") == []
 
+
+# --- SBOM reporter tests ---
+
+def test_sbom_reporter_cyclonedx_fallback(tmp_path):
+    """CycloneDX SBOM should generate valid JSON even without Docker."""
+    from app.reporters.sbom_reporter import generate_cyclonedx
+
+    findings = []
+    out = tmp_path / "sbom.cyclonedx.json"
+    generate_cyclonedx(findings, str(out), "test-target")
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    assert doc["bomFormat"] == "CycloneDX"
+    assert doc["specVersion"] == "1.4"
+    assert doc["metadata"]["component"]["name"] == "test-target"
+    assert "components" in doc
+    assert "vulnerabilities" in doc
+
+
+def test_sbom_reporter_spdx_fallback(tmp_path):
+    """SPDX SBOM should generate valid JSON even without Docker."""
+    from app.reporters.sbom_reporter import generate_spdx
+
+    findings = []
+    out = tmp_path / "sbom.spdx.json"
+    generate_spdx(findings, str(out), "test-target")
+
+    import json
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    assert doc["spdxVersion"] == "SPDX-2.3"
+    assert doc["documentName"] == "AppSecForge-MCP SBOM - test-target"
+    assert "packages" in doc
+
+
+def test_sbom_reporter_cyclonedx_with_findings(tmp_path):
+    """CycloneDX SBOM should include components and vulnerabilities from findings."""
+    from app.schemas import Finding
+    from app.reporters.sbom_reporter import generate_cyclonedx
+
+    findings = [
+        Finding(
+            id="CVE-2023-1234:target",
+            tool="trivy",
+            severity="HIGH",
+            title="CVE-2023-1234",
+            description="Test vulnerability",
+            file_path="requirements.txt",
+            line=None,
+            cwe="CWE-89",
+            mitre_attack="T1195",
+            remediation="Upgrade django",
+            raw_evidence={
+                "PkgName": "django",
+                "InstalledVersion": "1.11.0",
+                "FixedVersion": "1.11.29",
+                "PrimaryURL": "https://avd.aquasec.com/nvd/CVE-2023-1234",
+            },
+        )
+    ]
+    out = tmp_path / "sbom_with_findings.json"
+    generate_cyclonedx(findings, str(out), "test-target")
+
+    import json
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    assert len(doc["components"]) == 1
+    assert doc["components"][0]["name"] == "django"
+    assert doc["components"][0]["version"] == "1.11.0"
+    assert len(doc["vulnerabilities"]) == 1
+    assert doc["vulnerabilities"][0]["id"] == "CVE-2023-1234"
+

@@ -15,6 +15,7 @@ from app.engine import correlator
 from app.guardrails.scope_policy import PolicyViolationError, validate_path
 from app.reporters import (
     docx_reporter, excel_reporter, markdown_reporter, pdf_reporter, sarif_reporter,
+    sbom_reporter,
 )
 from app.scanners import deps_scanner, sast_scanner, secrets_scanner
 from app.schemas import Finding
@@ -85,7 +86,14 @@ def cli():
     show_default=True,
     help="Exit with code 1 if any finding meets or exceeds this severity.",
 )
-def scan(target, formats, fail_on):
+@click.option(
+    "--sbom",
+    default=None,
+    type=click.Choice(["cyclonedx", "spdx"], case_sensitive=False),
+    show_default=True,
+    help="Generate SBOM (CycloneDX or SPDX) alongside other reports.",
+)
+def scan(target, formats, fail_on, sbom):
     """Run secrets + SAST + dependency scans against TARGET and write reports."""
     target = os.path.abspath(target)
     try:
@@ -118,6 +126,40 @@ def scan(target, formats, fail_on):
         click.secho(f"  wrote {out}", fg="cyan")
 
     raise SystemExit(exit_code)
+
+
+@cli.command()
+@click.argument("target")
+@click.option(
+    "--format",
+    default="cyclonedx",
+    type=click.Choice(["cyclonedx", "spdx"], case_sensitive=False),
+    show_default=True,
+    help="SBOM format to generate.",
+)
+def sbom_cmd(target, format):
+    """Generate an SBOM (CycloneDX or SPDX) for TARGET."""
+    target = os.path.abspath(target)
+    try:
+        validate_path(AUTHORIZED_ROOT, target)
+    except PolicyViolationError as exc:
+        click.secho(str(exc), fg="red")
+        raise SystemExit(1)
+
+    scan_id = history.new_scan_id()
+    os.makedirs(REPORT_DIR, exist_ok=True)
+    out = os.path.join(REPORT_DIR, f"{scan_id}.{format}")
+
+    if format == "cyclonedx":
+        sbom_reporter.generate_cyclonedx([], out, target)
+    elif format == "spdx":
+        sbom_reporter.generate_spdx([], out, target)
+    else:
+        click.secho(f"Unsupported SBOM format: {format}", fg="red")
+        raise SystemExit(1)
+
+    click.secho(f"SBOM {format}: {scan_id}", fg="green")
+    click.secho(f"  wrote {out}", fg="cyan")
 
 
 if __name__ == "__main__":
