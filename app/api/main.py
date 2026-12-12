@@ -14,137 +14,181 @@ Endpoints:
 """
 from __future__ import annotations
 
-from typing import Any
+import hmac
+import os
+import re
+from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi.responses import FileResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from app.cli import _run_scanners_in_parallel, _fail_on_check, AUTHORIZED_ROOT, REPORT_DIR, REPORTERS
-from app.confirmation.confirmer import confirm_findings, apply_confirmations, CONFIRMED, FALSE_POSITIVE, UNCONFIRMED
+from app.cli import _fail_on_check as _cli_fail_on
+from app.confirmation.confirmer import (
+    CONFIRMED,
+    FALSE_POSITIVE,
+    UNCONFIRMED,
+    apply_confirmations,
+    confirm_findings,
+)
+from app.config import get_settings
 from app.db import history
 from app.engine import correlator
-from app.guardrails.scope_policy import PolicyViolationError, validate_path
+from app.guardrails.output_filter import scrub_finding
+from app.guardrails.scope_policy import (
+    PolicyViolationError,
+    resolve_scan_target,
+    validate_url,
+)
+from app.reporters import REPORTERS
 from app.schemas import Finding
+
+settings = get_settings()
 
 app = FastAPI(
     title="AppSecForge-MCP API",
-    version="3.3.0",
+    version="4.0.0",
     description="Standalone security orchestration platform REST API",
 )
 
+# ---------------------------------------------------------------------------
+# Authentication
+# ---------------------------------------------------------------------------
+
+security = HTTPBearer(auto_error=False)
+
+
+def _token_from_settings() -> Optional[str]:
+    return settings.api_token
+
+
+def require_auth(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+) -> None:
+    """FastAPI dependency: require Bearer token on all non-health endpoints."""
+    token = _token_from_settings()
+    if not token:
+        return  # Auth disabled (dev mode)
+    if credentials is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing authentication token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if not hmac.compare_digest(credentials.credentials, token):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
 
 # ---------------------------------------------------------------------------
-# Pydantic-style request/response models (using dicts for simplicity)
+# Request models
 # ---------------------------------------------------------------------------
 
-class ScanRequest(dict):
-    """Request body for POST /scan."""
-    pass
+
+from pydantic import BaseModel, Field
 
 
-class ScanResponse(dict):
-    """Response body for POST /scan."""
-    pass
+class ScanRequest(BaseModel):
+    """POST /scan body."""
 
-
-class FindingResponse(dict):
-    """Response body for finding endpoints."""
-    pass
+    target: str
+    scanners: Optional[str] = Field(default="secrets,sast,deps")
+    formats: Optional[str] = Field(default="md,sarif,pdf,docx,xlsx")
+    fail_on: str = Field(default="NONE")
+    allow_partial: bool = Field(default=False)
+    profile: Optional[str] = Field(default=None)
 
 
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
 
+
 @app.get("/health")
 def health() -> dict[str, str]:
-    """Health check endpoint."""
-    return {"status": "healthy", "version": "3.3.0"}
+    """Health check endpoint (no auth required)."""
+    return {"status": "healthy", "version": "4.0.0"}
 
 
-@app.post("/scan", response_model=dict)
-def scan_endpoint(target: str = Query(..., description="Path or URL to scan"),
-                  formats: str = Query("md,sarif,pdf,docx,xlsx", description="Comma-separated report formats"),
-                  fail_on: str = Query("NONE", description="Exit code threshold: NONE, LOW, MEDIUM, HIGH, CRITICAL")) -> dict[str, Any]:
-    """Run secrets + SAST + dependency scans against TARGET and write reports."""
+@app.post("/scan", response_model=None)
+def scan_endpoint(
+    body: ScanRequest,
+    _auth: None = Depends(require_auth),
+) -> dict[str, Any]:
+    """Run scanners against TARGET and write reports."""
     try:
-        validate_path(AUTHORIZED_ROOT, target)
+        resolved = resolve_scan_target(body.target)
+        target_str = str(resolved)
     except PolicyViolationError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    findings = correlator.correlate(_run_scanners_in_parallel(target))
+    scanner_list = [s.strip() for s in body.scanners.split(",") if s.strip()]
+    findings = correlator.correlate(_run_scanners_in_parallel(target_str, scanner_list))
     scan_id = history.new_scan_id()
-    history.record_scan(scan_id, target, findings)
+    history.record_scan(scan_id, target_str, findings)
 
-    exit_code = _fail_on_check(findings, fail_on.upper())
+    exit_code = _cli_fail_on(findings, body.fail_on.upper())
 
-    # Write reports
-    import os
-    os.makedirs(REPORT_DIR, exist_ok=True)
-    for fmt in [f.strip() for f in formats.split(",") if f.strip()]:
+    out_dir = settings.data_dir / "reports"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for fmt in [f.strip() for f in body.formats.split(",") if f.strip()]:
         if fmt not in REPORTERS:
             continue
-        out = os.path.join(REPORT_DIR, f"{scan_id}.{fmt}")
-        REPORTERS[fmt](findings, out)
+        out = out_dir / f"{scan_id}.{fmt}"
+        REPORTERS[fmt](findings, str(out))
 
     return {
         "scan_id": scan_id,
-        "target": target,
+        "target": target_str,
         "findings_count": len(findings),
         "exit_code": exit_code,
-        "formats": formats,
-        "reports_dir": REPORT_DIR,
+        "formats": body.formats,
+        "reports_dir": str(out_dir),
     }
 
 
 @app.get("/scans", response_model=list[dict[str, Any]])
-def list_scans() -> list[dict[str, Any]]:
+def list_scans(
+    _auth: None = Depends(require_auth),
+    limit: int = Query(50, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+) -> list[dict[str, Any]]:
     """List all scan runs, newest first."""
-    return history.list_scans()
+    return history.list_scans(limit=limit, offset=offset)
 
 
 @app.get("/scans/{scan_id}", response_model=dict[str, Any])
-def get_scan(scan_id: str) -> dict[str, Any]:
-    """Get scan details and findings for a scan ID."""
-    import re
-
+def get_scan(
+    scan_id: str,
+    _auth: None = Depends(require_auth),
+) -> dict[str, Any]:
+    """Get scan details and findings."""
     if not re.match(r"^[a-zA-Z0-9_-]+$", scan_id):
         raise HTTPException(status_code=400, detail=f"Invalid scan_id: {scan_id}")
 
     findings = history.get_scan(scan_id)
-    if not findings:
-        raise HTTPException(status_code=404, detail=f"Scan {scan_id} not found")
-
     scans = history.list_scans()
     scan_info = next((s for s in scans if s["scan_id"] == scan_id), None)
+    if scan_info is None and not findings:
+        raise HTTPException(status_code=404, detail=f"Scan {scan_id} not found")
 
     return {
         "scan_id": scan_id,
         "target": scan_info["target"] if scan_info else None,
         "started_at": scan_info["started_at"] if scan_info else None,
         "findings_count": scan_info["findings_count"] if scan_info else len(findings),
-        "findings": [
-            {
-                "id": f.id,
-                "tool": f.tool,
-                "severity": f.severity,
-                "title": f.title,
-                "description": f.description,
-                "file_path": f.file_path,
-                "line": f.line,
-                "cwe": f.cwe,
-                "owasp_category": f.owasp_category,
-                "mitre_attack": f.mitre_attack,
-                "remediation": f.remediation,
-                "raw_evidence": f.raw_evidence,
-            }
-            for f in findings
-        ],
+        "findings": [_finding_response_dict(f) for f in findings],
     }
 
 
 @app.get("/findings/{finding_id}", response_model=dict[str, Any])
-def get_finding(finding_id: str) -> dict[str, Any]:
+def get_finding(
+    finding_id: str,
+    _auth: None = Depends(require_auth),
+) -> dict[str, Any]:
     """Get a specific finding by its ID (format: scan_id:tool:title)."""
     import re
 
@@ -161,26 +205,17 @@ def get_finding(finding_id: str) -> dict[str, Any]:
 
     for f in findings:
         if f.id == finding_id:
-            return {
-                "id": f.id,
-                "tool": f.tool,
-                "severity": f.severity,
-                "title": f.title,
-                "description": f.description,
-                "file_path": f.file_path,
-                "line": f.line,
-                "cwe": f.cwe,
-                "owasp_category": f.owasp_category,
-                "mitre_attack": f.mitre_attack,
-                "remediation": f.remediation,
-                "raw_evidence": f.raw_evidence,
-            }
+            return _finding_response_dict(f)
 
     raise HTTPException(status_code=404, detail=f"Finding {finding_id} not found")
 
 
 @app.post("/verify/{finding_id}", response_model=dict[str, Any])
-def verify_finding(finding_id: int, target: str = Query(..., description="Target path or URL to re-scan")) -> dict[str, Any]:
+def verify_finding(
+    finding_id: int,
+    target: str = Query(..., description="Target path or URL to re-scan"),
+    _auth: None = Depends(require_auth),
+) -> dict[str, Any]:
     """Verify a finding by re-scanning the target and update its status."""
     result = history.verify_finding_in_db(finding_id, target)
 
@@ -191,7 +226,10 @@ def verify_finding(finding_id: int, target: str = Query(..., description="Target
 
 
 @app.get("/scans/{scan_id}/confirm", response_model=dict[str, Any])
-def confirm_scan(scan_id: str) -> dict[str, Any]:
+def confirm_scan(
+    scan_id: str,
+    _auth: None = Depends(require_auth),
+) -> dict[str, Any]:
     """Confirm all findings for a scan and update their statuses."""
     import re
 
@@ -213,14 +251,77 @@ def confirm_scan(scan_id: str) -> dict[str, Any]:
         "scan_id": scan_id,
         "confirmed": confirmed_count,
         "false_positives": false_positive_count,
-        "unconfirmed": unconfirmed_count,
-        "findings": [
-            {
-                "id": f.id,
-                "title": f.title,
-                "confirmation_status": f.raw_evidence.get("confirmation_status"),
-                "confirmation_reason": f.raw_evidence.get("confirmation_reason"),
-            }
-            for f, r in results
-        ],
+        "unconfirmed_count": unconfirmed_count,
     }
+
+
+@app.get("/scans/{scan_id}/findings", response_model=list[dict[str, Any]])
+def list_scan_findings(
+    scan_id: str,
+    _auth: None = Depends(require_auth),
+    severity: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    limit: int = Query(50, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+) -> list[dict[str, Any]]:
+    """List findings for a scan with optional filtering."""
+    if not re.match(r"^[a-zA-Z0-9_-]+$", scan_id):
+        raise HTTPException(status_code=400, detail=f"Invalid scan_id: {scan_id}")
+    findings = history.list_findings(
+        scan_id, severity=severity, status=status, limit=limit, offset=offset
+    )
+    return [_finding_response_dict(f) for f in findings]
+
+
+@app.get("/scans/{scan_id}/reports/{fmt}")
+def get_report(
+    scan_id: str,
+    fmt: str,
+    _auth: None = Depends(require_auth),
+):
+    """Stream a generated report file."""
+    if not re.match(r"^[a-zA-Z0-9_-]+$", scan_id):
+        raise HTTPException(status_code=400, detail=f"Invalid scan_id: {scan_id}")
+    if fmt not in REPORTERS:
+        raise HTTPException(status_code=400, detail=f"Unsupported format: {fmt}")
+
+    out_dir = settings.data_dir / "reports"
+    out = out_dir / f"{scan_id}.{fmt}"
+    if not out.exists():
+        raise HTTPException(status_code=404, detail=f"Report {scan_id}.{fmt} not found")
+
+    return FileResponse(path=str(out), filename=f"{scan_id}.{fmt}")
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _finding_response_dict(f: Finding) -> dict[str, Any]:
+    """Serialize a Finding for API response (redacts secrets via output filter)."""
+    scrubbed, _ = scrub_finding(f.model_dump())
+    return scrubbed
+
+
+def _run_scanners_in_parallel(
+    target: str, scanner_list: Optional[list[str]] = None
+) -> list[Finding]:
+    """Run the requested scanners and return findings."""
+    from app.scanners import deps_scanner, sast_scanner, secrets_scanner
+
+    runners = {
+        "secrets": secrets_scanner.scan,
+        "sast": sast_scanner.scan,
+        "deps": deps_scanner.scan,
+    }
+
+    all_findings = []
+    for name in scanner_list or ["secrets", "sast", "deps"]:
+        fn = runners.get(name)
+        if fn:
+            try:
+                all_findings.extend(fn(target))
+            except Exception:
+                pass
+    return correlator.correlate(all_findings)

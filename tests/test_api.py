@@ -15,7 +15,7 @@ def test_health() -> None:
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "healthy"
-    assert data["version"] == "3.3.0"
+    assert data["version"] == "4.0.0"
 
 
 def test_list_scans_empty() -> None:
@@ -47,7 +47,7 @@ def test_verify_nonexistent_finding() -> None:
 
 def test_scan_invalid_target() -> None:
     """Scan with path traversal target returns 400."""
-    response = client.post("/scan", params={"target": "../../etc/passwd"})
+    response = client.post("/scan", json={"target": "../../etc/passwd"})
     assert response.status_code == 400
 
 
@@ -64,13 +64,13 @@ def test_scan_valid_target(monkeypatch) -> None:
     cli_module.sast_scanner.scan = lambda t: []
     cli_module.deps_scanner.scan = lambda t: []
     try:
-        response = client.post("/scan", params={"target": "tests/dummy_vuln_app"})
+        response = client.post("/scan", json={"target": "tests/dummy_vuln_app"})
         assert response.status_code == 200
         data = response.json()
         assert "scan_id" in data
         assert "target" in data
         assert "findings_count" in data
-        assert data["target"] == "tests/dummy_vuln_app"
+        assert "dummy_vuln_app" in data["target"]
     finally:
         cli_module.secrets_scanner.scan = orig["secrets"]
         cli_module.sast_scanner.scan = orig["sast"]
