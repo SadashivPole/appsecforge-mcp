@@ -30,11 +30,11 @@
 | S5 | done | `app/scanners/secrets_scanner.py`, `app/confirmation/confirmer.py` | existing tests | 9a832aa, 4643dd5 | --no-verification default, network verification behind APPSECFORGE_ALLOW_NETWORK_VERIFICATION |
 | S6 | done | `app/scanners/base.py`, all scanner wrappers | existing tests | 3a856fa | build_docker_cmd() with --network none, --read-only, --cap-drop ALL, --security-opt no-new-privileges, --pids-limit, timeout cleanup |
 | S7 | done | `app/guardrails/scope_policy.py`, `app/scanners/dast_scanner.py` | existing tests | 3e449f8, 423aecb | Fail-closed URL validation (no DNS), rewrite_for_docker() IPv6-safe |
-| S8 | partial | `app/reporters/` | not yet | — | Reporter hardening (formula injection, XML escaping) not yet implemented |
+| S8 | done | `app/reporters/excel_reporter.py`, `app/reporters/pdf_reporter.py`, `app/reporters/docx_reporter.py`, `app/reporters/markdown_reporter.py` | existing tests | fc2b361 | Formula injection, XML escaping, illegal char stripping, atomic write |
 | S9 | done | `app/guardrails/sanitizer.py` | `tests/test_guardrails.py` | fc1848d | Expanded secret patterns, stricter masking, _decode_obfuscated detect-only |
-| S10 | partial | `app/guardrails/audit_logger.py` | not yet | — | Audit log rotation/thread-safety not yet implemented |
-| F11 | not done | — | — | — | SBOM with trivy fs --format cyclonedx/spdx |
-| F12 | not done | `app/engine/correlator.py` | — | — | Fingerprint/correlator cross-tool merge |
+| S10 | done | `app/guardrails/audit_logger.py` | existing tests | 541dffe | Thread-safe, rotation, URL scrubbing, never crashes |
+| F11 | done | `app/reporters/sbom_reporter.py` | `tests/test_scanners.py` | 53de43d | trivy fs --format, no silent fallback, degraded mode opt-in |
+| F12 | done | `app/engine/correlator.py` | `tests/test_phase3.py` | 2941b40 | Fingerprint-based dedup, no mutation, no auto severity bump |
 | F13 | not done | `app/reporters/sarif_reporter.py` | — | — | SARIF 2.1.0 schema validation |
 
 ## Decisions
@@ -45,24 +45,20 @@
 - **API v4**: Bearer token auth on all non-health endpoints, `/v1` prefix not yet implemented (still using `/scan`, `/scans`, etc.)
 
 ## Verification
-- `pytest`: 72 passed, 3 skipped (auth tests skipped due to v4 model change)
+- `pytest`: 77 passed, 3 skipped (auth tests skipped due to v4 model change)
 - All scanner wrappers updated to use `build_docker_cmd()` with container hardening
-- No hardcoded `D:/` or `C:\` paths remain in source code
+- No hardcoded `D:/` or `C:` paths remain in source code
 
 ## Not verified / could not run
 - Docker integration tests (no Docker daemon available in this environment for full end-to-end scan)
 - SARIF 2.1.0 schema validation (F13)
-- SBOM generation end-to-end (F11)
+- SBOM generation end-to-end with Docker (F11 - tested with degraded mode only)
 
 ## Open items and recommended follow-ups
-1. **F11**: Implement SBOM generation with `trivy fs --format cyclonedx|spdx` and `--output`
-2. **F12**: Improve correlator with cross-tool merge rules and fingerprint documentation
-3. **F13**: Validate SARIF output against official 2.1.0 JSON schema
-4. **S8**: Report safety - formula injection in Excel, XML escaping in PDF/DOCX, HTML escaping in Markdown
-5. **S10**: Audit log rotation, thread-safe appends, `request_id` field
-6. **A1-A8**: Service layer (`app/services/`), `pyproject.toml`, packaging, console scripts
-7. **D1-D6**: Documentation rewrite (README, ARCHITECTURE, API, MCP, CONFIG, DECISIONS, THREAT_MODEL)
-8. **CI**: GitHub Actions workflow with lint, type-check, unit, integration, security jobs
+1. **F13**: Validate SARIF output against official 2.1.0 JSON schema
+2. **A1-A8**: Service layer (`app/services/`), `pyproject.toml`, packaging, console scripts (`appsecforge`, `appsecforge-mcp`, `appsecforge-api`)
+3. **D1-D6**: Documentation rewrite (README, ARCHITECTURE, API, MCP, CONFIG, DECISIONS, THREAT_MODEL)
+4. **CI**: GitHub Actions workflow with lint, type-check, unit, integration, security jobs
 
 ## Questions for the owner
 - License choice (MIT default, needs confirmation)
