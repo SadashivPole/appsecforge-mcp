@@ -35,7 +35,8 @@ def test_secret_redacted():
     text = "key=AKIAIOSFODNN7EXAMPLE"
     out = redact_secrets(text)
     assert "AKIAIOSFODNN7EXAMPLE" not in out
-    assert out == "key=AKIA************MPLE"
+    # 20-char secret: reveal max 4 chars (20%), hide the rest
+    assert out == "key=AKIA****************"
 
 
 def test_secret_not_leaked_in_sanitize():
@@ -255,9 +256,9 @@ def test_github_token_redacted():
     text = "token=ghp_abcdefghijklmnopqrstuvwxyz0123456789"
     out = redact_secrets(text)
     assert "ghp_abcdefghijklmnopqrstuvwxyz0123456789" not in out
-    assert "[REDACTED]" not in out or True  # masked with prefix/suffix
+    # 40-char token: reveal max 4 chars (10%), hide the rest
     assert out.startswith("token=ghp_")
-    assert out.endswith("6789")
+    assert out.count("*") >= 30
     assert "*" in out
 
 
