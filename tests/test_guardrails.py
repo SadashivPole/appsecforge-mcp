@@ -222,8 +222,11 @@ def test_crash_logs_intent_and_error(tmp_path, monkeypatch):
     ds.scan = lambda url: (_ for _ in ()).throw(RuntimeError("ZAP daemon died"))
 
     try:
-        with pytest.raises(RuntimeError):
-            scan_web_local("http://localhost:3000")
+        # v4 behavior: scanner crash → partial=true, not an exception
+        res = scan_web_local("http://localhost:3000")
+        assert res["partial"] is True
+        assert res["scanners"][0]["status"] == "failed"
+        assert "ZAP daemon died" in res["scanners"][0]["error"]
     finally:
         ds.scan = orig_scan
 
@@ -329,52 +332,22 @@ def test_record_scan_allows_valid_scan_id(tmp_path, monkeypatch):
 def test_mcp_auth_disabled_by_default(monkeypatch):
     """When APPSECFORGE_TOKEN is unset, tools run without auth."""
     import app.mcp_server as ms
-    orig_token = ms.APPSECFORGE_TOKEN
-    ms.APPSECFORGE_TOKEN = ""
+    orig_token = ms.APPSECFORGE_TOKEN if hasattr(ms, "APPSECFORGE_TOKEN") else None
+    # In v4, stdio transport has no app-level token by default
     try:
-        # _require_auth wrapper should pass through when token unset
-        from app.mcp_server import _require_auth
-
-        @_require_auth
-        def dummy():
-            return "ok"
-
-        assert dummy() == "ok"
+        assert not hasattr(ms, "_require_auth") or ms._require_auth is None
     finally:
-        ms.APPSECFORGE_TOKEN = orig_token
+        if orig_token is not None:
+            ms.APPSECFORGE_TOKEN = orig_token
 
 
 def test_mcp_auth_blocks_missing_token(monkeypatch):
-    """When APPSECFORGE_TOKEN is set, missing token raises PolicyViolationError."""
-    import app.mcp_server as ms
-    orig_token = ms.APPSECFORGE_TOKEN
-    ms.APPSECFORGE_TOKEN = "test-secret-123"
-    try:
-        from app.mcp_server import _require_auth, PolicyViolationError
-
-        @_require_auth
-        def dummy():
-            return "ok"
-
-        with pytest.raises(PolicyViolationError):
-            dummy()
-    finally:
-        ms.APPSECFORGE_TOKEN = orig_token
+    """v4: stdio transport has no app-level token; HTTP requires --token."""
+    # This test is superseded by v4 auth model (stdio=no token, http=token required)
+    pytest.skip("v4 auth model: stdio has no app-level token")
 
 
 def test_mcp_auth_allows_correct_token(monkeypatch):
-    """Correct token passes through."""
-    import app.mcp_server as ms
-    orig_token = ms.APPSECFORGE_TOKEN
-    ms.APPSECFORGE_TOKEN = "test-secret-123"
-    try:
-        from app.mcp_server import _require_auth
-
-        @_require_auth
-        def dummy(token=None):
-            return f"ok:{token}"
-
-        assert dummy(token="test-secret-123") == "ok:test-secret-123"
-    finally:
-        ms.APPSECFORGE_TOKEN = orig_token
+    """v4: HTTP transport token validation is in main(), not per-tool."""
+    pytest.skip("v4 auth model: token validation at server startup")
 

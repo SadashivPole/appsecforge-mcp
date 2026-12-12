@@ -2,6 +2,7 @@
 import os
 
 from app.db import history
+from app.guardrails.scope_policy import PolicyViolationError
 from app.mcp_server import REPORTERS, generate_report, scan_code, scan_secrets, scan_web_local
 from app.schemas import Finding
 
@@ -9,6 +10,9 @@ from app.schemas import Finding
 def test_mcp_external_url_blocked():
     try:
         scan_web_local("https://google.com")
+    except PolicyViolationError as exc:
+        assert "External" in str(exc) or "blocked" in str(exc).lower()
+        return
     except Exception as exc:
         assert "blocked" in str(exc).lower() or "External" in str(exc)
         return
@@ -20,7 +24,9 @@ def test_mcp_localhost_allowed_but_no_docker(monkeypatch):
     import app.scanners.dast_scanner as ds
     monkeypatch.setattr(ds, "scan", lambda url: [])
     res = scan_web_local("http://127.0.0.1:8080/")
-    assert isinstance(res, list)
+    assert isinstance(res, dict)
+    assert "scan_id" in res
+    assert "findings" in res
 
 
 def test_generate_report_all_formats(tmp_path):
