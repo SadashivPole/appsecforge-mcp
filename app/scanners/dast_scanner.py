@@ -6,18 +6,21 @@ MITRE ATT&CK T1190 (Exploit Public-Facing Application).
 Windows Docker networking: ``localhost``/``127.0.0.1`` targets are rewritten
 to ``host.docker.internal`` so the ZAP container can reach the host.
 
-ZAP baseline JSON is written to a temp file mounted into the container
-(``zap-baseline.py -J -`` stdout output is not supported by this image).
+ZAP baseline JSON is written to a temp file mounted into the container.
 
 Image pinned to digest for supply-chain integrity (no `:latest`).
+
+DAST exit codes: 0 = clean, 1 = FAIL rules fired, 2 = WARN only, 3 = real error.
 """
 from __future__ import annotations
 
 import os
 import tempfile
-from typing import Any
-from urllib.parse import urlparse, urlunparse
+from typing import Any, Optional
+from urllib.parse import urlparse
 
+from app.config import get_settings
+from app.guardrails.scope_policy import rewrite_for_docker
 from app.scanners.base import ScannerError, _parse_json_output, _run_docker
 from app.schemas import Finding, Severity
 
@@ -34,36 +37,47 @@ _RISK_MAP = {
     "info": "LOW",
 }
 
+DEFAULT_SPIDER_MINUTES = 1
+
 
 def _normalize_severity(value: Any) -> Severity:
     return _RISK_MAP.get(str(value).lower(), "LOW")
 
 
-def _rewrite_for_docker(url: str) -> str:
-    """Rewrite localhost/127.0.0.1 to host.docker.internal for Docker networking."""
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-    if host in ("localhost", "127.0.0.1", "::1"):
-        parsed = parsed._replace(netloc=parsed.netloc.replace(host, "host.docker.internal"))
-    return urlunparse(parsed)
+def _normalize_cwe(value: Any) -> Optional[str]:
+    """Normalize ZAP cweid: None when missing, empty, 0, or -1."""
+    if value is None:
+        return None
+    s = str(value).strip()
+    if not s or s in ("0", "-1", "None", "none"):
+        return None
+    return s
 
 
 def _parse(raw: str) -> list[Finding]:
     findings: list[Finding] = []
     for data in _parse_json_output(raw):
-        for site in data.get("site", []) if isinstance(data, dict) else []:
+        if not isinstance(data, dict):
+            continue
+        for site in data.get("site", []) or []:
+            if not isinstance(site, dict):
+                continue
             for alert in site.get("alerts", []) or []:
+                if not isinstance(alert, dict):
+                    continue
                 url = str(alert.get("url") or "")
+                plugin_id = str(alert.get("pluginid") or "")
+                cwe = _normalize_cwe(alert.get("cweid"))
                 findings.append(
                     Finding(
-                        id=f"{alert.get('pluginid')}:{url}",
+                        id=f"{plugin_id}:{url}",
                         tool=TOOL,
                         severity=_normalize_severity(alert.get("risk")),
                         title=str(alert.get("alert") or "DAST finding"),
                         description=str(alert.get("description") or ""),
                         file_path=urlparse(url).path or url,
                         line=None,
-                        cwe=str(alert.get("cweid") or None),
+                        cwe=cwe,
                         owasp_category=None,
                         mitre_attack=MITRE_ATTACK,
                         remediation=str(alert.get("solution") or "Review the exposed endpoint."),
@@ -73,32 +87,61 @@ def _parse(raw: str) -> list[Finding]:
     return findings
 
 
-def scan(target_url: str) -> list[Finding]:
-    """Run ZAP baseline scan against ``target_url`` (localhost only) and return normalized findings."""
-    docker_url = _rewrite_for_docker(target_url)
+def scan(target_url: str, spider_minutes: int = DEFAULT_SPIDER_MINUTES) -> list[Finding]:
+    """Run ZAP baseline scan against ``target_url`` (localhost only).
+
+    The report is read **inside** the temporary directory block so that
+    a missing or unreadable report raises :class:`ScannerError` instead of
+    silently returning ``[]``.
+    """
+    settings = get_settings()
+    docker_url = rewrite_for_docker(target_url)
+
     with tempfile.TemporaryDirectory() as td:
+        # Make the temp dir writable by the ZAP container user.
+        os.chmod(td, 0o777)
         report_path = os.path.join(td, "report.json")
+
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "-v",
+            f"{td}:/zap/wrk",
+            ZAP_IMAGE,
+            "zap-baseline.py",
+            "--autooff",
+            "-t",
+            docker_url,
+            "-m",
+            str(spider_minutes),
+            "-J",
+            "/zap/wrk/report.json",
+        ]
+        # On Linux, allow the container to reach the host via host-gateway.
+        if os.name != "nt":
+            cmd.insert(4, "--add-host=host.docker.internal:host-gateway")
+
         stdout = _run_docker(
-            [
-                "docker",
-                "run",
-                "--rm",
-                "-v",
-                f"{td}:/zap/wrk",
-                ZAP_IMAGE,
-                "zap-baseline.py",
-                "--autooff",
-                "-t",
-                docker_url,
-                "-m",
-                "0",
-                "-J",
-                "/zap/wrk/report.json",
-            ],
-            timeout=300,
+            cmd,
+            timeout=settings.scanner_timeout_dast,
+            ok_exit_codes=(0, 1, 2),
         )
-    try:
-        raw = open(report_path, encoding="utf-8").read()
-    except Exception:
-        return []
+
+        # Read the report INSIDE the with block so the temp dir still exists.
+        try:
+            with open(report_path, encoding="utf-8") as fh:
+                raw = fh.read()
+        except FileNotFoundError as exc:
+            raise ScannerError(
+                f"ZAP report not written to {report_path}; "
+                f"scanner may have failed. Stdout: {stdout[-200:] if stdout else ''}"
+            ) from exc
+        except Exception as exc:
+            raise ScannerError(
+                f"ZAP report unreadable: {exc}"
+            ) from exc
+
+    if not raw.strip():
+        raise ScannerError("ZAP report is empty")
     return _parse(raw)

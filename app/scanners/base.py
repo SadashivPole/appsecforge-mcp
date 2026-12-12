@@ -26,19 +26,22 @@ class ScannerError(Exception):
     """
 
 
-def _run_docker(cmd: list[str], timeout: int = 300) -> str:
+def _run_docker(cmd: list[str], timeout: int = 300, ok_exit_codes: tuple[int, ...] = (0,)) -> str:
     """Run a Docker container and return its stdout.
 
     Args:
         cmd: Full docker run command as a list of strings.
         timeout: Maximum seconds to wait for the container.
+        ok_exit_codes: Exit codes considered successful (default: only 0).
+            ZAP baseline uses exit code 1 (FAIL rules) and 2 (WARN only),
+            so callers pass ``ok_exit_codes=(0, 1, 2)`` for ZAP.
 
     Returns:
         Decoded stdout text from the container.
 
     Raises:
-        ScannerError: On non-zero exit, timeout, missing docker binary,
-            or any other invocation failure.
+        ScannerError: On non-zero exit (not in ok_exit_codes), timeout,
+            missing docker binary, or any other invocation failure.
     """
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -51,9 +54,10 @@ def _run_docker(cmd: list[str], timeout: int = 300) -> str:
     except Exception as exc:  # pragma: no cover - defensive catch-all
         raise ScannerError(f"Docker invocation failed: {exc}") from exc
 
-    if proc.returncode != 0:
+    if proc.returncode not in ok_exit_codes:
+        stderr_tail = proc.stderr.strip()[-500:] if proc.stderr else ""
         raise ScannerError(
-            f"Scanner exited {proc.returncode}: {proc.stderr.strip()[-500:]}"
+            f"Scanner exited {proc.returncode}: {stderr_tail}"
         )
     return proc.stdout
 
