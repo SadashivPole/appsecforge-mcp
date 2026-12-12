@@ -54,6 +54,8 @@ class Finding(BaseModel):
     installed_version: Optional[str] = None
     fixed_version: Optional[str] = None
     cvss: Optional[float] = None
+    #: Keyed HMAC of a detected secret (never the plaintext secret).
+    secret_fingerprint: Optional[str] = None
 
     model_config = {
         "populate_by_name": True,

@@ -53,20 +53,47 @@ def _parse(raw: str) -> list[Finding]:
     findings: list[Finding] = []
     # Semgrep may emit a single JSON object or NDJSON (one JSON per line).
     for data in _parse_json_output(raw):
-        for res in data.get("results", []) if isinstance(data, dict) else []:
+        if not isinstance(data, dict):
+            continue
+        # Surface parse errors
+        for err in data.get("errors", []) or []:
+            err_msg = str(err)
+            findings.append(
+                Finding(
+                    id=f"semgrep-error:{err_msg[:50]}",
+                    tool=TOOL,
+                    severity="MEDIUM",
+                    title="Semgrep parse error",
+                    description=err_msg,
+                    file_path="",
+                    line=None,
+                    cwe=None,
+                    owasp_category=None,
+                    mitre_attack=None,
+                    remediation="Review Semgrep output for errors.",
+                    raw_evidence={"error": err_msg},
+                )
+            )
+        for res in data.get("results", []) or []:
             extra = res.get("extra", {}) or {}
             metadata = extra.get("metadata", {}) or {}
             cwe = _cwe_from(metadata)
             owasp = _first(metadata.get("owasp"))
             start = res.get("start", {}) or {}
             cpath = str(res.get("path") or "")
-            rule_id = str(res.get("rule_id") or "semgrep-rule")
+            # Use check_id (preferred) with rule_id fallback
+            check_id = str(res.get("check_id") or res.get("rule_id") or "semgrep-rule")
+            # Title: last segment of check_id, or human title from metadata
+            title = check_id.split(".")[-1] if "." in check_id else check_id
+            human_title = _first(metadata.get("title")) or _first(metadata.get("short_description"))
+            if human_title:
+                title = human_title
             findings.append(
                 Finding(
-                    id=f"{rule_id}:{cpath}:{start.get('line')}",
+                    id=f"{check_id}:{cpath}:{start.get('line')}",
                     tool=TOOL,
                     severity=_normalize_severity(extra.get("severity")),
-                    title=rule_id,
+                    title=title,
                     description=str(extra.get("message") or ""),
                     file_path=_normalize_path(cpath),
                     line=start.get("line"),
@@ -75,6 +102,7 @@ def _parse(raw: str) -> list[Finding]:
                     mitre_attack=None,
                     remediation="Review and fix the flagged code according to the matched rule.",
                     raw_evidence=res,
+                    rule_id=check_id,
                 )
             )
     return findings

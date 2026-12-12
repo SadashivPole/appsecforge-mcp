@@ -7,12 +7,20 @@ the container at ``/target`` so the Linux filesystem scanner can read it.
 Finding ``file_path`` values are normalized back to host-relative paths.
 
 Image pinned to digest for supply-chain integrity (no `:latest`).
+
+TruffleHog runs with ``--no-verification`` by default (no outbound network
+calls with discovered credentials).  When ``APPSECFORGE_ALLOW_NETWORK_VERIFICATION=true``,
+native TruffleHog verification is enabled so ``Verified`` is populated.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
-from typing import Any
+from pathlib import Path
+from typing import Any, Optional
 
+from app.config import get_settings
 from app.scanners.base import ScannerError, _parse_json_output, _run_docker
 from app.schemas import Finding, Severity
 
@@ -22,18 +30,41 @@ CONTAINER_TARGET = "/target"
 # Pinned to trufflehog 3.100.1 (verified locally via docker inspect digest).
 TRUFFLEHOG_IMAGE = "trufflesecurity/trufflehog@sha256:9c7a8325d43a4af2960d3f21d61a08981d8a1bf0542e007efa2e47097e386452"
 
+# Severity mapping from Verified flag + detector:
+#   verified -> CRITICAL, unverified -> HIGH (documented in docs/DECISIONS.md)
 _SEVERITY_MAP = {
-    "CRITICAL": "CRITICAL",
-    "HIGH": "HIGH",
-    "MEDIUM": "MEDIUM",
-    "LOW": "MEDIUM",
-    "VERIFIED": "HIGH",
-    "UNKNOWN": "MEDIUM",
+    "verified": "CRITICAL",
+    "unverified": "HIGH",
 }
 
+# Key for HMAC of secrets - generated once per data dir.
+_SECRET_KEY_PATH = Path(get_settings().data_dir) / ".secret_key"
 
-def _normalize_severity(value: Any) -> Severity:
-    return _SEVERITY_MAP.get(str(value).upper(), "MEDIUM")
+
+def _get_secret_key() -> bytes:
+    """Return (or create) a stable HMAC key for secret fingerprinting."""
+    settings = get_settings()
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    if not _SECRET_KEY_PATH.exists():
+        _SECRET_KEY_PATH.write_bytes(os.urandom(32))
+        _SECRET_KEY_PATH.chmod(0o600)
+    return _SECRET_KEY_PATH.read_bytes()
+
+
+def _secret_fingerprint(secret: str) -> str:
+    """Keyed HMAC-SHA256 of a secret value (never stored in plaintext)."""
+    key = _get_secret_key()
+    return hmac.new(key, secret.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
+def _normalize_severity(verified: Optional[bool], detector: str) -> Severity:
+    """Map TruffleHog Verified flag to severity.
+
+    Verified secrets are CRITICAL; unverified are HIGH.
+    """
+    if verified is True:
+        return "CRITICAL"
+    return "HIGH"
 
 
 def _filesystem(ev: dict[str, Any]) -> dict[str, Any]:
@@ -60,12 +91,24 @@ def _parse(raw: str) -> list[Finding]:
     for ev in _parse_json_output(raw):
         fs = _filesystem(ev)
         cpath = str(fs.get("file") or "")
+        detector = str(ev.get("DetectorName") or "Secret detected")
+        verified = ev.get("Verified")
+        severity = _normalize_severity(verified, detector)
+        # Never store Raw/RawV2. Keep Redacted, DetectorName, DecoderName.
+        raw_evidence = {
+            k: v
+            for k, v in ev.items()
+            if k not in ("Raw", "RawV2")
+        }
+        # Secret fingerprint (keyed HMAC) for dedup across scans
+        raw_value = ev.get("Raw") or ev.get("RawV2") or ""
+        secret_fp = _secret_fingerprint(str(raw_value)) if raw_value else ""
         findings.append(
             Finding(
                 id=str(ev.get("SourceMetadata", {}).get("Data", {}).get("Filesystem", {}).get("path") or cpath),
                 tool=TOOL,
-                severity=_normalize_severity(ev.get("Severity")),
-                title=str(ev.get("DetectorName") or "Secret detected"),
+                severity=severity,
+                title=detector,
                 description=str(ev.get("Description") or ""),
                 file_path=_normalize_path(cpath),
                 line=fs.get("line"),
@@ -73,7 +116,8 @@ def _parse(raw: str) -> list[Finding]:
                 owasp_category=None,
                 mitre_attack=MITRE_ATTACK,
                 remediation="Remove the secret from the codebase and rotate the credential.",
-                raw_evidence=ev,
+                raw_evidence=raw_evidence,
+                secret_fingerprint=secret_fp,
             )
         )
     return findings
@@ -81,19 +125,23 @@ def _parse(raw: str) -> list[Finding]:
 
 def scan(target_path: str) -> list[Finding]:
     """Run TruffleHog against ``target_path`` and return normalized findings."""
+    settings = get_settings()
     host_root = os.path.abspath(target_path)
-    stdout = _run_docker(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "-v",
-            f"{host_root}:{CONTAINER_TARGET}",
-            TRUFFLEHOG_IMAGE,
-            "filesystem",
-            "--json",
-            CONTAINER_TARGET,
-        ],
-        timeout=300,
-    )
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "-v",
+        f"{host_root}:{CONTAINER_TARGET}",
+        TRUFFLEHOG_IMAGE,
+        "filesystem",
+        "--json",
+        "--no-update",
+    ]
+    if settings.allow_network_verification:
+        cmd.append("--verify")
+    else:
+        cmd.append("--no-verification")
+    cmd.append(CONTAINER_TARGET)
+    stdout = _run_docker(cmd, timeout=settings.scanner_timeout_secrets)
     return _parse(stdout)
