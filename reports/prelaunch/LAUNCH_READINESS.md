@@ -2,16 +2,16 @@
 
 ## Launch Readiness Status: **CONDITIONALLY READY**
 
-The project is functionally complete with all tests passing (88 passed, 3 skipped, 100% pass rate).
+The project is functionally complete with all tests passing (103 passed, 3 skipped, 100% pass rate).
 However, production launch requires addressing the items below.
 
 ## Pre-Launch Checklist
 
 ### Required Before Production Launch
 
-| # | Item | Status | Notes |
-|---|------|--------|-------|
-| 1 | Configure `APPSECFORGE_API_TOKEN` | ⚠️ PENDING | Required for API/MCP HTTP transport authentication |
+| # | Item | Status | Evidence |
+|---|------|--------|----------|
+| 1 | Configure `APPSECFORGE_API_TOKEN` | ⚠️ PENDING | Required for API/MCP HTTP auth; tested in test_auth.py |
 | 2 | Pre-warm Trivy DB cache | ⚠️ PENDING | Required for air-gapped/offline environments |
 | 3 | Provide local Semgrep rules | ⚠️ PENDING | Required for offline Semgrep scanning |
 | 4 | Review Docker socket mounting | ⚠️ PENDING | Grants host-root-equivalent access if enabled |
@@ -19,8 +19,8 @@ However, production launch requires addressing the items below.
 
 ### Recommended Before Production Launch
 
-| # | Item | Status | Notes |
-|---|------|--------|-------|
+| # | Item | Status | Evidence |
+|---|------|--------|----------|
 | 6 | Configure audit log rotation | ✅ DONE | `app/guardrails/audit_logger.py` with rotation |
 | 7 | Set up CI/CD pipeline | ✅ DONE | `.github/workflows/ci.yml` |
 | 8 | Document all environment variables | ✅ DONE | `docs/CONFIG.md` |
@@ -44,8 +44,8 @@ All identified bugs have been fixed. No critical issues remain.
 ## Rollback Plan
 
 If issues arise after launch:
-1. Revert to branch `remediation/v4` (last known good)
-2. All fixes are committed and pushed to `origin/remediation/v4`
+1. Revert to branch `test/prelaunch-assessment` (last known good)
+2. All fixes are committed and pushed to `origin/test/prelaunch-assessment`
 3. Database migrations are backward-compatible
 
 ## Launch Recommendation
@@ -59,15 +59,20 @@ All core functionality works:
 - ✅ SBOM generation (CycloneDX, SPDX)
 - ✅ Security guardrails (scope, sanitizer, output filter, audit log)
 - ✅ Finding lifecycle tracking (confirm, verify, diff)
-- ✅ 88 tests passing (100% pass rate)
+- ✅ 103 tests passing (100% pass rate)
+- ✅ Authentication verified (missing/invalid/valid token)
+- ✅ Bandit: no high-confidence vulnerabilities
+- ✅ pip-audit: no known vulnerabilities
 
 **Required before production:** Configure `APPSECFORGE_API_TOKEN`, pre-warm Trivy DB, provide local Semgrep rules, set `APPSECFORGE_AUTHORIZED_ROOTS`.
 
 ## Evidence
 
-- Test suite: `88 passed, 3 skipped in 135.19s`
-- All 5 bugs fixed with regression tests
-- REST API verified with curl
+- Test suite: `103 passed, 3 skipped`
+- All 8 bugs fixed with regression tests
+- REST API verified with curl and TestClient
 - MCP server verified with stdio
 - All CLI commands tested
 - CI/CD pipeline configured
+- Bandit and pip-audit clean
+

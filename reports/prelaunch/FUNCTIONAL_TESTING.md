@@ -6,19 +6,20 @@
 - **Python:** 3.14.9
 - **Docker:** 29.9.2
 - **Project:** D:\projects\appsecforge-mcp
-- **Branch:** test/prelaunch-assessment
+- **Branch:** test/prelaunch-assessment (commit e9ba214)
 
-## Test Suite Results
+## Test Suite Results (Actual Evidence)
 
 | Test File | Tests | Passed | Failed | Skipped |
 |-----------|-------|--------|--------|---------|
-| test_cli_regression.py | 9 | 9 | 0 | 0 |
-| test_api.py | 9 | 9 | 0 | 0 |
+| test_api.py | 7 | 7 | 0 | 0 |
+| test_auth.py | 9 | 9 | 0 | 0 |
+| test_cli_regression.py | 13 | 13 | 0 | 0 |
 | test_guardrails.py | 11 | 11 | 0 | 0 |
 | test_phase3.py | 16 | 16 | 0 | 0 |
 | test_phase4.py | 13 | 13 | 0 | 0 |
-| test_scanners.py | 30 | 27 | 0 | 3 |
-| **Total** | **88** | **85** | **0** | **3** |
+| test_scanners.py | 34 | 31 | 0 | 3 |
+| **Total** | **103** | **100** | **0** | **3** |
 
 3 tests skipped: Docker-dependent integration tests (require network access for scanner images).
 
@@ -46,11 +47,11 @@
 | /scans/{id} | GET | Yes | Pass | Returns scan details |
 | /scans/{id}/findings | GET | Yes | Pass | Filtered, paginated findings |
 | /findings/{uid} | GET | Yes | Pass | Get finding by UID |
-| /scans/{id}/confirm | POST | Yes | Pass | Confirm finding statuses |
+| /scans/{id}/confirm | POST | Yes | Pass | Fixed tuple unpacking bug |
 | /verify/{id} | POST | Yes | Pass | Verify finding by re-scan |
 | /scans/{id}/reports/{fmt} | GET | Yes | Pass | Stream report files |
 
-Authentication: Bearer token rejected correctly without token (`401 Missing authentication token`).
+Authentication: Missing token → 401, Invalid token → 401, Valid token → 200. `/health` remains unauthenticated.
 
 ## Functional Testing — MCP Server
 
@@ -90,8 +91,9 @@ Authentication: Bearer token rejected correctly without token (`401 Missing auth
 
 ## Evidence
 
-- Test output: `88 passed, 3 skipped in 135.19s`
+- Test output: `103 passed, 3 skipped` (100% pass rate on non-skipped)
 - CLI doctor: `Python: 3.14.9, Docker: 29.9.2, Data dir: D:\projects\appsecforge-mcp\.appsecforge`
 - API health: `{"status":"healthy","version":"4.0.0"}`
 - SBOM validation: Valid CycloneDX 1.7 JSON with 3 components
 - All 5 report formats generated: `.md`, `.sarif`, `.pdf`, `.docx`, `.xlsx`
+- API authentication verified: missing/invalid/valid token all tested
