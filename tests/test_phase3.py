@@ -30,18 +30,76 @@ def _finding(tool, sev, title, file_path, line, cwe=None, mitre=None):
 def test_correlator_merges_duplicates_and_elevates():
     findings = [
         _finding("semgrep", "HIGH", "SQL injection", "a.py", 10, "CWE-89"),
-        _finding("trufflehog", "MEDIUM", "SQL injection", "a.py", 10),
+        _finding("trufflehog", "MEDIUM", "SQL injection", "a.py", 10, "CWE-89"),
     ]
     merged = correlator.correlate(findings)
     assert len(merged) == 1
-    assert merged[0].tool == "semgrep+trufflehog"
-    assert merged[0].severity == "CRITICAL"
-    assert merged[0].raw_evidence.get("confidence") == "high"
+    assert merged[0].tool == "semgrep"  # primary tool, not joined
+    assert "trufflehog" in merged[0].sources
+    assert merged[0].severity == "HIGH"  # no auto-bump (default off)
+    assert merged[0].confidence == "high"
+    assert "deduplicated_from" in merged[0].raw_evidence
+
+    # With bump_severity_on_multi_tool=True, severity elevates
+    merged2 = correlator.correlate(findings, bump_severity_on_multi_tool=True)
+    assert len(merged2) == 1
+    assert merged2[0].severity == "CRITICAL"
 
 
 def test_correlator_keeps_unique():
     findings = [_finding("semgrep", "HIGH", "X", "a.py", 1), _finding("trivy", "HIGH", "Y", "b.py", 2)]
     assert len(correlator.correlate(findings)) == 2
+
+
+def test_correlator_same_cve_different_packages_stay_separate():
+    """Same CVE, same file, different packages → two findings (F12)."""
+    findings = [
+        _finding("trivy", "HIGH", "CVE-2023-1234", "req.txt", 1, "CWE-1104"),
+        _finding("trivy", "HIGH", "CVE-2023-1234", "req.txt", 1, "CWE-1104"),
+    ]
+    # Different packages means different fingerprints → stay separate
+    findings[0].package = "django"
+    findings[0].installed_version = "1.11.0"
+    findings[0].fingerprint = "cve:django:1.11.0"
+    findings[1].package = "flask"
+    findings[1].installed_version = "2.0.0"
+    findings[1].fingerprint = "cve:flask:2.0.0"
+    merged = correlator.correlate(findings)
+    assert len(merged) == 2
+
+
+def test_correlator_same_line_different_cwe_stays_separate():
+    """Same line, different CWE → remain separate (F12)."""
+    findings = [
+        _finding("semgrep", "HIGH", "SQLi", "a.py", 10, "CWE-89"),
+        _finding("semgrep", "HIGH", "XSS", "a.py", 10, "CWE-79"),
+    ]
+    merged = correlator.correlate(findings)
+    assert len(merged) == 2
+
+
+def test_correlator_no_input_mutation():
+    """Correlator must not mutate input findings (F12)."""
+    findings = [
+        _finding("semgrep", "HIGH", "SQL injection", "a.py", 10, "CWE-89"),
+        _finding("trufflehog", "MEDIUM", "SQL injection", "a.py", 10, "CWE-89"),
+    ]
+    original_tool = findings[0].tool
+    original_severity = findings[0].severity
+    correlator.correlate(findings)
+    assert findings[0].tool == original_tool
+    assert findings[0].severity == original_severity
+
+
+def test_correlator_cross_tool_overlap():
+    """Cross-tool overlap detection for SAST+secrets on same line."""
+    findings = [
+        _finding("semgrep", "HIGH", "SQLi", "a.py", 10, "CWE-89"),
+        _finding("trufflehog", "HIGH", "AWS key", "a.py", 10, "CWE-89"),
+    ]
+    overlaps = correlator.find_cross_tool_overlaps(findings)
+    assert len(overlaps) == 1
+    assert overlaps[0][0].tool != overlaps[0][1].tool
 
 
 def test_history_record_and_compare(tmp_path):
