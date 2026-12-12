@@ -15,7 +15,6 @@ Endpoints:
 from __future__ import annotations
 
 import hmac
-import os
 import re
 from typing import Any, Optional
 
@@ -38,10 +37,10 @@ from app.guardrails.output_filter import scrub_finding
 from app.guardrails.scope_policy import (
     PolicyViolationError,
     resolve_scan_target,
-    validate_url,
 )
 from app.reporters import REPORTERS
 from app.schemas import Finding
+from pydantic import BaseModel, Field
 
 settings = get_settings()
 
@@ -88,9 +87,6 @@ def require_auth(
 # ---------------------------------------------------------------------------
 
 
-from pydantic import BaseModel, Field
-
-
 class ScanRequest(BaseModel):
     """POST /scan body."""
 
@@ -125,7 +121,7 @@ def scan_endpoint(
     except PolicyViolationError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    scanner_list = [s.strip() for s in body.scanners.split(",") if s.strip()]
+    scanner_list = [s.strip() for s in (body.scanners or "").split(",") if s.strip()]
     findings = correlator.correlate(_run_scanners_in_parallel(target_str, scanner_list))
     scan_id = history.new_scan_id()
     history.record_scan(scan_id, target_str, findings)
@@ -134,7 +130,7 @@ def scan_endpoint(
 
     out_dir = settings.data_dir / "reports"
     out_dir.mkdir(parents=True, exist_ok=True)
-    for fmt in [f.strip() for f in body.formats.split(",") if f.strip()]:
+    for fmt in [f.strip() for f in (body.formats or "").split(",") if f.strip()]:
         if fmt not in REPORTERS:
             continue
         out = out_dir / f"{scan_id}.{fmt}"
@@ -190,8 +186,6 @@ def get_finding(
     _auth: None = Depends(require_auth),
 ) -> dict[str, Any]:
     """Get a specific finding by its ID (format: scan_id:tool:title)."""
-    import re
-
     if not re.match(r"^[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+:.+$", finding_id):
         raise HTTPException(status_code=400, detail=f"Invalid finding_id: {finding_id}")
 
@@ -231,8 +225,6 @@ def confirm_scan(
     _auth: None = Depends(require_auth),
 ) -> dict[str, Any]:
     """Confirm all findings for a scan and update their statuses."""
-    import re
-
     if not re.match(r"^[a-zA-Z0-9_-]+$", scan_id):
         raise HTTPException(status_code=400, detail=f"Invalid scan_id: {scan_id}")
 
@@ -243,9 +235,9 @@ def confirm_scan(
     results = confirm_findings(findings)
     apply_confirmations(findings, results)
 
-    confirmed_count = sum(1 for _, r in results if r.status == CONFIRMED)
-    false_positive_count = sum(1 for _, r in results if r.status == FALSE_POSITIVE)
-    unconfirmed_count = sum(1 for _, r in results if r.status == UNCONFIRMED)
+    confirmed_count = sum(1 for r in results if r.status == CONFIRMED)
+    false_positive_count = sum(1 for r in results if r.status == FALSE_POSITIVE)
+    unconfirmed_count = sum(1 for r in results if r.status == UNCONFIRMED)
 
     return {
         "scan_id": scan_id,
@@ -278,7 +270,7 @@ def get_report(
     scan_id: str,
     fmt: str,
     _auth: None = Depends(require_auth),
-):
+) -> Any:
     """Stream a generated report file."""
     if not re.match(r"^[a-zA-Z0-9_-]+$", scan_id):
         raise HTTPException(status_code=400, detail=f"Invalid scan_id: {scan_id}")

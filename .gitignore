@@ -8,8 +8,20 @@ __pycache__/
 *.xlsx
 reports/
 
-# Track README but ignore generated markdown reports
+# Track prelaunch assessment reports (sanitized, no secrets/paths)
+!reports/prelaunch/
+!reports/prelaunch/*.md
+
+# Track root README
 !README.md
+
+# Do not track generated scanner reports, databases, or audit logs
+reports/*.sarif
+reports/*.pdf
+reports/*.docx
+reports/*.xlsx
+reports/*.md
+!.gitkeep
 
 # Audit logs (SIEM) - never commit
 *.log

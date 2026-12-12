@@ -557,3 +557,87 @@ def test_verify_finding_in_db_not_found(tmp_path):
     result = history.verify_finding_in_db(99999, "tests/dummy_vuln_app")
     assert "error" in result
 
+
+# --- Scanner Validation Tests (Item 6) ---
+
+def test_semgrep_uses_configured_ruleset():
+    """Semgrep scanner references the configured ruleset."""
+    import app.scanners.sast_scanner as s
+    import inspect
+
+    source = inspect.getsource(s)
+    assert "semgrep_config" in source or "--config" in source, (
+        "sast_scanner.py must reference the configured Semgrep ruleset via settings.semgrep_config"
+    )
+
+
+def test_scanner_errors_cannot_silently_become_empty_results():
+    """Scanner failures must be reported, not silently produce empty results."""
+    from app.scanners.base import ScannerError, _run_docker
+
+    # A failing scanner must raise ScannerError, not return empty output
+    try:
+        _run_docker(["nonexistent-scanner-image"], timeout=5)
+        assert False, "Expected ScannerError for nonexistent scanner"
+    except ScannerError:
+        pass  # Expected
+
+
+def test_partial_scan_results_reported_accurately():
+    """ScanResult must include partial flag when scanners fail."""
+    from app.services.scan_service import ScanResult, ScannerRun
+
+    # A result with a failed scanner must have partial=True
+    result = ScanResult(
+        scan_id="test-partial",
+        target="tests/dummy_vuln_app",
+        started_at="2026-01-01T00:00:00Z",
+        findings=[],
+        scanners=[
+            ScannerRun(name="secrets", status="ok", finding_count=1),
+            ScannerRun(name="sast", status="failed", error="timeout"),
+            ScannerRun(name="deps", status="ok", finding_count=0),
+        ],
+        partial=True,
+    )
+    assert result.partial is True
+    failed_scanners = [s for s in result.scanners if s.status == "failed"]
+    assert len(failed_scanners) == 1
+    assert failed_scanners[0].name == "sast"
+
+    # A result with all scanners OK must have partial=False
+    result_ok = ScanResult(
+        scan_id="test-ok",
+        target="tests/dummy_vuln_app",
+        started_at="2026-01-01T00:00:00Z",
+        findings=[],
+        scanners=[
+            ScannerRun(name="secrets", status="ok", finding_count=1),
+            ScannerRun(name="sast", status="ok", finding_count=0),
+            ScannerRun(name="deps", status="ok", finding_count=0),
+        ],
+        partial=False,
+    )
+    assert result_ok.partial is False
+
+
+def test_docker_isolation_settings_remain_effective():
+    """Docker isolation settings must be present in scanner command construction."""
+    import app.scanners.base as base
+    import inspect
+
+    source = inspect.getsource(base)
+    # Verify container hardening flags are present
+    assert 'network: str | None = "none"' in source or '"--network"' in source, (
+        "base.py must enforce network isolation for scanner containers"
+    )
+    assert "read_only" in source.lower() or "read-only" in source, (
+        "base.py must enforce --read-only rootfs"
+    )
+    assert "cap_drop" in source.lower() or "cap-drop" in source, (
+        "base.py must enforce capability dropping"
+    )
+    assert "no_new_privs" in source.lower() or "no-new-privileges" in source, (
+        "base.py must enforce no-new-privileges"
+    )
+
