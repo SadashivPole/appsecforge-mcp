@@ -1,225 +1,218 @@
-"""SBOM (Software Bill of Materials) reporter for AppSecForge-MCP v3.0.
+"""SBOM (Software Bill of Materials) reporter for AppSecForge-MCP v4.
 
-Generates CycloneDX 1.4 and SPDX 2.3 documents from Trivy dependency scan
-results. These are machine-readable inventories of every package in the
-target, with versions, licenses (when available), and associated
-vulnerabilities — suitable for supply-chain compliance audits (NIST SSDF,
-CISA, etc.).
+Generates CycloneDX 1.4 and SPDX 2.3 documents using Trivy's native SBOM
+output (`trivy fs --format cyclonedx|spdx --output`). Reads the output file
+inside the temporary directory block so a missing/unreadable report raises
+SbomError instead of silently succeeding.
 
-Output is deterministic: no LLM involvement, no external network calls.
+No silent fallback: on any failure, raises SbomError. A degraded mode is
+available only via ``allow_degraded=True`` and carries an explicit
+``"degraded": true`` property.
 """
 from __future__ import annotations
 
 import json
 import os
-import subprocess
 import tempfile
+import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
-from app.schemas import Finding
+from app.config import get_settings
+from app.scanners.base import ScannerError, build_docker_cmd, _run_docker
+
+settings = get_settings()
 
 TOOL = "trivy"
 TRIVY_IMAGE = "aquasec/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"
 
 
-def _run_trivy_sbom(target_path: str, fmt: str, timeout: int = 600) -> str:
-    """Run `trivy sbom` and return the raw document string.
+class SbomError(Exception):
+    """Raised when SBOM generation fails and degraded mode is not enabled."""
+
+
+def _validate_cyclonedx(doc: dict[str, Any]) -> None:
+    """Validate that a CycloneDX document has required top-level keys."""
+    if doc.get("bomFormat") != "CycloneDX":
+        raise SbomError("Invalid CycloneDX: missing bomFormat")
+    if "specVersion" not in doc:
+        raise SbomError("Invalid CycloneDX: missing specVersion")
+    if "components" not in doc:
+        raise SbomError("Invalid CycloneDX: missing components")
+
+
+def _validate_spdx(doc: dict[str, Any]) -> None:
+    """Validate that an SPDX document has required top-level keys."""
+    if "spdxVersion" not in doc:
+        raise SbomError("Invalid SPDX: missing spdxVersion")
+    if "packages" not in doc:
+        raise SbomError("Invalid SPDX: missing packages")
+
+
+def generate_sbom(
+    target_path: str,
+    fmt: str,
+    output_path: str,
+    *,
+    allow_degraded: bool = False,
+) -> str:
+    """Generate an SBOM using Trivy and write to ``output_path``.
 
     Args:
         target_path: Directory or file to scan.
         fmt: Either "cyclonedx" or "spdx".
-        timeout: Maximum seconds to wait.
+        output_path: Path to write the SBOM document.
+        allow_degraded: If True, write a degraded SBOM with
+            ``"degraded": true`` on failure instead of raising.
 
     Returns:
-        SBOM document as a JSON string.
+        The output path.
 
     Raises:
-        RuntimeError: If Trivy fails.
+        SbomError: If Trivy fails and degraded mode is not enabled.
     """
-    import subprocess as _subprocess
+    if fmt not in ("cyclonedx", "spdx"):
+        raise SbomError(f"Unsupported SBOM format: {fmt}")
 
-    host_root = os.path.abspath(target_path)
+    host_root = str(Path(target_path).resolve())
+    container_name = f"appsecforge-sbom-{uuid.uuid4().hex[:12]}"
+
     with tempfile.TemporaryDirectory() as td:
-        out_path = os.path.join(td, "sbom.json")
+        # Make temp dir writable by container user
+        os.chmod(td, 0o777)
+        out_name = "sbom.json"
+        out_path_in_container = f"/out/{out_name}"
+
+        cmd = build_docker_cmd(
+            image=TRIVY_IMAGE,
+            args=[
+                "fs",
+                "--quiet",
+                "--no-progress",
+                "--skip-db-update",
+                f"--format={fmt}",
+                f"--output={out_path_in_container}",
+                "/target",
+            ],
+            mounts=[(host_root, "/target", True), (td, "/out", False)],
+            network="none",
+            read_only=True,
+            cap_drop_all=True,
+            no_new_privs=True,
+            pids_limit=settings.docker_pids_limit,
+            memory_limit=settings.docker_memory_limit,
+            cpu_limit=settings.docker_cpu_limit,
+            container_name=container_name,
+            tmpfs=["/tmp"],
+        )
+
         try:
-            proc = _subprocess.run(
-                [
-                    "docker",
-                    "run",
-                    "--rm",
-                    "-v",
-                    f"{host_root}:/target",
-                    TRIVY_IMAGE,
-                    "sbom",
-                    f"--format={fmt}",
-                    f"--output={out_path}",
-                    "/target",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-        except _subprocess.TimeoutExpired as exc:
-            raise RuntimeError(f"Trivy SBOM timed out after {timeout}s") from exc
-        except FileNotFoundError as exc:
-            raise RuntimeError("Docker daemon not reachable") from exc
+            _run_docker(cmd, timeout=settings.scanner_timeout_sbom)
+        except ScannerError as exc:
+            if allow_degraded:
+                _write_degraded_sbom(output_path, fmt, target_path, str(exc))
+                return output_path
+            raise SbomError(f"Trivy SBOM generation failed: {exc}") from exc
 
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"Trivy SBOM exited {proc.returncode}: {proc.stderr.strip()[-500:]}"
-            )
+        # Read output inside the with block
+        actual_out = os.path.join(td, out_name)
+        if not os.path.exists(actual_out):
+            if allow_degraded:
+                _write_degraded_sbom(output_path, fmt, target_path, "report not written")
+                return output_path
+            raise SbomError(f"SBOM report not written to {actual_out}")
 
-        try:
-            with open(out_path, encoding="utf-8") as fh:
-                return fh.read()
-        except FileNotFoundError:
-            # Trivy may write to stdout instead; fall back to proc.stdout
-            return proc.stdout
+        with open(actual_out, encoding="utf-8") as fh:
+            raw = fh.read()
 
+    if not raw.strip():
+        if allow_degraded:
+            _write_degraded_sbom(output_path, fmt, target_path, "empty report")
+            return output_path
+        raise SbomError("SBOM report is empty")
 
-def _cyclonedx_from_findings(
-    findings: list[Finding], target_name: str = "target"
-) -> dict[str, Any]:
-    """Build a CycloneDX 1.4 BOM from normalized findings.
-
-    Each dependency vulnerability in the findings becomes a component with
-    its associated vulnerability recorded.
-    """
-    components: list[dict[str, Any]] = []
-    vulnerabilities: list[dict[str, Any]] = []
-    seen_packages: dict[str, dict[str, Any]] = {}
-
-    for f in findings:
-        if f.tool != "trivy":
-            continue
-        pkg = f.raw_evidence.get("PkgName") or f.title
-        version = f.raw_evidence.get("InstalledVersion") or "0.0.0"
-        key = f"{pkg}@{version}"
-
-        if key not in seen_packages:
-            comp = {
-                "type": "library",
-                "name": pkg,
-                "version": version,
-                "purl": f"pkg:generic/{pkg}@{version}",
-            }
-            seen_packages[key] = comp
-            components.append(comp)
-
-        # Vulnerability entry
-        cve = f.title if f.title and f.title.startswith("CVE-") else None
-        if cve:
-            vulnerabilities.append(
-                {
-                    "id": cve,
-                    "source": {
-                        "name": "trivy",
-                        "url": f"https://avd.aquasec.com/nvd/{cve}",
-                    },
-                    "ratings": [
-                        {
-                            "severity": f.severity.title()
-                            if f.severity
-                            else "Unknown",
-                            "score": None,
-                            "method": "CVSSv3",
-                            "vector": None,
-                        }
-                    ],
-                    "advisories": [
-                        {
-                            "title": f.description or "",
-                            "url": f.raw_evidence.get("PrimaryURL") or "",
-                        }
-                    ],
-                    "affects": [
-                        {
-                            "ref": f"pkg:generic/{pkg}@{version}",
-                            "range": {
-                                "versions": [
-                                    {
-                                        "version": f.raw_evidence.get(
-                                            "InstalledVersion", "0.0.0"
-                                        ),
-                                        "status": "affected",
-                                    }
-                                ]
-                            },
-                        }
-                    ],
-                }
-            )
-
-    return {
-        "bomFormat": "CycloneDX",
-        "specVersion": "1.4",
-        "serialNumber": f"urn:uuid:{__import__('uuid').uuid4()}",
-        "version": 1,
-        "metadata": {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "tools": [{"name": "AppSecForge-MCP", "version": "3.0.0"}],
-            "component": {
-                "type": "application",
-                "name": target_name,
-                "version": "0.0.0",
-            },
-        },
-        "components": components,
-        "vulnerabilities": vulnerabilities,
-    }
-
-
-def generate_cyclonedx(findings: list[Finding], output_path: str, target: str = "target") -> str:
-    """Generate a CycloneDX 1.4 SBOM and write to ``output_path``."""
-    # Prefer live Trivy SBOM for completeness; fall back to synthesized BOM.
     try:
-        raw = _run_trivy_sbom(target, "cyclonedx")
         doc = json.loads(raw)
-    except Exception:
-        doc = _cyclonedx_from_findings(findings, target)
+    except json.JSONDecodeError as exc:
+        if allow_degraded:
+            _write_degraded_sbom(output_path, fmt, target_path, f"invalid JSON: {exc}")
+            return output_path
+        raise SbomError(f"Invalid SBOM JSON: {exc}") from exc
 
+    # Validate document structure
+    if fmt == "cyclonedx":
+        _validate_cyclonedx(doc)
+    else:
+        _validate_spdx(doc)
+
+    # Write validated output
     with open(output_path, "w", encoding="utf-8") as fh:
         json.dump(doc, fh, indent=2)
+
     return output_path
 
 
-def generate_spdx(findings: list[Finding], output_path: str, target: str = "target") -> str:
-    """Generate an SPDX 2.3 SBOM and write to ``output_path``."""
-    try:
-        raw = _run_trivy_sbom(target, "spdx")
-        doc = json.loads(raw)
-    except Exception:
-        doc = _cyclonedx_from_findings(findings, target)
-        # Best-effort SPDX-shaped wrapper
+def _write_degraded_sbom(
+    output_path: str, fmt: str, target_path: str, reason: str
+) -> None:
+    """Write a degraded SBOM with explicit ``degraded: true`` marker."""
+    if fmt == "cyclonedx":
+        doc: dict[str, Any] = {
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.4",
+            "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+            "version": 1,
+            "degraded": True,
+            "degraded_reason": reason,
+            "metadata": {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "tools": [{"name": "AppSecForge-MCP", "version": "4.0.0"}],
+                "component": {
+                    "type": "application",
+                    "name": target_path,
+                    "version": "0.0.0",
+                },
+            },
+            "components": [],
+            "vulnerabilities": [],
+        }
+    else:
         doc = {
             "spdxVersion": "SPDX-2.3",
             "dataLicense": "CC0-1.0",
             "SPDXID": "SPDXRef-DOCUMENT",
-            "documentName": f"AppSecForge-MCP SBOM - {target}",
-            "documentNamespace": f"https://appsecforge-mcp.local/sbom/{target}",
+            "documentName": f"AppSecForge-MCP SBOM - {target_path}",
+            "documentNamespace": f"https://appsecforge-mcp.local/sbom/{target_path}",
             "creator": {
-                "tool": "AppSecForge-MCP-3.0.0",
+                "tool": "AppSecForge-MCP-4.0.0",
                 "created": datetime.now(timezone.utc).isoformat(),
             },
+            "degraded": True,
+            "degraded_reason": reason,
             "packages": [],
             "relationships": [],
         }
-        for f in findings:
-            if f.tool != "trivy":
-                continue
-            pkg = f.raw_evidence.get("PkgName") or f.title
-            version = f.raw_evidence.get("InstalledVersion") or "0.0.0"
-            doc["packages"].append(
-                {
-                    "SPDXID": f"SPDXRef-Package-{pkg}-{version}",
-                    "packageName": pkg,
-                    "packageVersion": version,
-                    "packageDownloadLocation": "NOASSERTION",
-                    "filesAnalyzed": False,
-                }
-            )
 
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     with open(output_path, "w", encoding="utf-8") as fh:
         json.dump(doc, fh, indent=2)
-    return output_path
+
+
+# Backward-compatible aliases
+def generate_cyclonedx(
+    findings: list, output_path: str, target: str = "target"
+) -> str:
+    """Generate CycloneDX SBOM (backward-compatible wrapper).
+
+    Note: ``findings`` parameter is ignored; SBOM is generated from Trivy's
+    native output for completeness.
+    """
+    return generate_sbom(target, "cyclonedx", output_path)
+
+
+def generate_spdx(
+    findings: list, output_path: str, target: str = "target"
+) -> str:
+    """Generate SPDX SBOM (backward-compatible wrapper)."""
+    return generate_sbom(target, "spdx", output_path)

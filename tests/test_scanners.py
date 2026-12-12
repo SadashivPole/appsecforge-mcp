@@ -173,39 +173,39 @@ def test_parse_json_output_handles_ndjson():
 # --- SBOM reporter tests ---
 
 def test_sbom_reporter_cyclonedx_fallback(tmp_path):
-    """CycloneDX SBOM should generate valid JSON even without Docker."""
-    from app.reporters.sbom_reporter import generate_cyclonedx
+    """CycloneDX SBOM should generate valid degraded JSON when Docker unavailable."""
+    from app.reporters.sbom_reporter import generate_sbom
 
-    findings = []
     out = tmp_path / "sbom.cyclonedx.json"
-    generate_cyclonedx(findings, str(out), "test-target")
+    generate_sbom("test-target", "cyclonedx", str(out), allow_degraded=True)
     doc = json.loads(out.read_text(encoding="utf-8"))
     assert doc["bomFormat"] == "CycloneDX"
     assert doc["specVersion"] == "1.4"
     assert doc["metadata"]["component"]["name"] == "test-target"
+    assert doc["degraded"] is True
     assert "components" in doc
     assert "vulnerabilities" in doc
 
 
 def test_sbom_reporter_spdx_fallback(tmp_path):
-    """SPDX SBOM should generate valid JSON even without Docker."""
-    from app.reporters.sbom_reporter import generate_spdx
+    """SPDX SBOM should generate valid degraded JSON when Docker unavailable."""
+    from app.reporters.sbom_reporter import generate_sbom
 
-    findings = []
     out = tmp_path / "sbom.spdx.json"
-    generate_spdx(findings, str(out), "test-target")
+    generate_sbom("test-target", "spdx", str(out), allow_degraded=True)
 
     import json
     doc = json.loads(out.read_text(encoding="utf-8"))
     assert doc["spdxVersion"] == "SPDX-2.3"
     assert doc["documentName"] == "AppSecForge-MCP SBOM - test-target"
+    assert doc["degraded"] is True
     assert "packages" in doc
 
 
 def test_sbom_reporter_cyclonedx_with_findings(tmp_path):
-    """CycloneDX SBOM should include components and vulnerabilities from findings."""
+    """CycloneDX SBOM degraded mode with findings (Docker unavailable in tests)."""
     from app.schemas import Finding
-    from app.reporters.sbom_reporter import generate_cyclonedx
+    from app.reporters.sbom_reporter import generate_sbom
 
     findings = [
         Finding(
@@ -228,15 +228,26 @@ def test_sbom_reporter_cyclonedx_with_findings(tmp_path):
         )
     ]
     out = tmp_path / "sbom_with_findings.json"
-    generate_cyclonedx(findings, str(out), "test-target")
+    generate_sbom("test-target", "cyclonedx", str(out), allow_degraded=True)
 
     import json
     doc = json.loads(out.read_text(encoding="utf-8"))
-    assert len(doc["components"]) == 1
-    assert doc["components"][0]["name"] == "django"
-    assert doc["components"][0]["version"] == "1.11.0"
-    assert len(doc["vulnerabilities"]) == 1
-    assert doc["vulnerabilities"][0]["id"] == "CVE-2023-1234"
+    assert doc["degraded"] is True
+    assert "components" in doc
+    assert "vulnerabilities" in doc
+
+
+def test_sbom_reporter_raises_without_degraded(tmp_path):
+    """SbomError raised when Docker unavailable and degraded mode off."""
+    from app.reporters.sbom_reporter import generate_sbom, SbomError
+
+    out = tmp_path / "sbom.should_not_exist.json"
+    try:
+        generate_sbom("test-target", "cyclonedx", str(out), allow_degraded=False)
+        assert False, "Expected SbomError"
+    except SbomError:
+        pass
+    assert not out.exists()
 
 
 # --- Confirmation engine tests ---
