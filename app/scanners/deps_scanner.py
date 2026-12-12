@@ -10,9 +10,16 @@ Image pinned to digest for supply-chain integrity (no `:latest`).
 from __future__ import annotations
 
 import os
+import uuid
 from typing import Any
 
-from app.scanners.base import ScannerError, _parse_json_output, _run_docker
+from app.config import get_settings
+from app.scanners.base import (
+    ScannerError,
+    _parse_json_output,
+    _run_docker,
+    build_docker_cmd,
+)
 from app.schemas import Finding, Severity
 
 TOOL = "trivy"
@@ -74,21 +81,34 @@ def _parse(raw: str) -> list[Finding]:
 
 def scan(target_path: str) -> list[Finding]:
     """Run Trivy filesystem scan against ``target_path`` and return normalized findings."""
+    settings = get_settings()
     host_root = os.path.abspath(target_path)
-    stdout = _run_docker(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "-v",
-            f"{host_root}:{CONTAINER_TARGET}",
-            TRIVY_IMAGE,
-            "fs",
-            "--quiet",
-            "--format",
-            "json",
-            CONTAINER_TARGET,
+    container_name = f"appsecforge-trivy-{uuid.uuid4().hex[:12]}"
+    cmd = build_docker_cmd(
+        image=TRIVY_IMAGE,
+        args=[
+            arg for arg in [
+                "fs",
+                "--quiet",
+                "--format",
+                "json",
+                "--scanners",
+                settings.trivy_scanners,
+                "--no-progress",
+                "--skip-db-update" if settings.trivy_skip_db_update else None,
+                CONTAINER_TARGET,
+            ] if arg
         ],
-        timeout=600,
+        mounts=[(host_root, CONTAINER_TARGET, True)],
+        network="none",
+        read_only=True,
+        cap_drop_all=True,
+        no_new_privs=True,
+        pids_limit=settings.docker_pids_limit,
+        memory_limit=settings.docker_memory_limit,
+        cpu_limit=settings.docker_cpu_limit,
+        container_name=container_name,
+        tmpfs=["/tmp"],
     )
+    stdout = _run_docker(cmd, timeout=settings.scanner_timeout_deps)
     return _parse(stdout)

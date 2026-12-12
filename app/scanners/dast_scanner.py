@@ -16,12 +16,18 @@ from __future__ import annotations
 
 import os
 import tempfile
+import uuid
 from typing import Any, Optional
 from urllib.parse import urlparse
 
 from app.config import get_settings
 from app.guardrails.scope_policy import rewrite_for_docker
-from app.scanners.base import ScannerError, _parse_json_output, _run_docker
+from app.scanners.base import (
+    ScannerError,
+    _parse_json_output,
+    _run_docker,
+    build_docker_cmd,
+)
 from app.schemas import Finding, Severity
 
 TOOL = "zap"
@@ -102,26 +108,34 @@ def scan(target_url: str, spider_minutes: int = DEFAULT_SPIDER_MINUTES) -> list[
         os.chmod(td, 0o777)
         report_path = os.path.join(td, "report.json")
 
-        cmd = [
-            "docker",
-            "run",
-            "--rm",
-            "-v",
-            f"{td}:/zap/wrk",
-            ZAP_IMAGE,
-            "zap-baseline.py",
-            "--autooff",
-            "-t",
-            docker_url,
-            "-m",
-            str(spider_minutes),
-            "-J",
-            "/zap/wrk/report.json",
-        ]
-        # On Linux, allow the container to reach the host via host-gateway.
+        container_name = f"appsecforge-zap-{uuid.uuid4().hex[:12]}"
+        add_host = None
         if os.name != "nt":
-            cmd.insert(4, "--add-host=host.docker.internal:host-gateway")
+            add_host = "host.docker.internal:host-gateway"
 
+        cmd = build_docker_cmd(
+            image=ZAP_IMAGE,
+            args=[
+                "zap-baseline.py",
+                "--autooff",
+                "-t",
+                docker_url,
+                "-m",
+                str(spider_minutes),
+                "-J",
+                "/zap/wrk/report.json",
+            ],
+            mounts=[(td, "/zap/wrk", False)],
+            network=None,  # ZAP needs network access
+            read_only=False,  # Needs to write report
+            cap_drop_all=True,
+            no_new_privs=True,
+            pids_limit=settings.docker_pids_limit,
+            memory_limit=settings.docker_memory_limit,
+            cpu_limit=settings.docker_cpu_limit,
+            container_name=container_name,
+            add_host=add_host,
+        )
         stdout = _run_docker(
             cmd,
             timeout=settings.scanner_timeout_dast,

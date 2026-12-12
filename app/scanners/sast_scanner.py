@@ -10,9 +10,16 @@ Image pinned to digest for supply-chain integrity (no `:latest`).
 from __future__ import annotations
 
 import os
+import uuid
 from typing import Any, Optional
 
-from app.scanners.base import ScannerError, _parse_json_output, _run_docker
+from app.config import get_settings
+from app.scanners.base import (
+    ScannerError,
+    _parse_json_output,
+    _run_docker,
+    build_docker_cmd,
+)
 from app.schemas import Finding, Severity
 
 TOOL = "semgrep"
@@ -110,21 +117,30 @@ def _parse(raw: str) -> list[Finding]:
 
 def scan(target_path: str) -> list[Finding]:
     """Run Semgrep against ``target_path`` and return normalized findings."""
+    settings = get_settings()
     host_root = os.path.abspath(target_path)
-    stdout = _run_docker(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "-v",
-            f"{host_root}:{CONTAINER_TARGET}",
-            SEMGREP_IMAGE,
+    container_name = f"appsecforge-semgrep-{uuid.uuid4().hex[:12]}"
+    cmd = build_docker_cmd(
+        image=SEMGREP_IMAGE,
+        args=[
             "semgrep",
             "--json",
             "--config",
-            "auto",
+            settings.semgrep_config,
+            "--metrics=off",
+            "--disable-version-check",
             CONTAINER_TARGET,
         ],
-        timeout=300,
+        mounts=[(host_root, CONTAINER_TARGET, True)],
+        network="none",
+        read_only=True,
+        cap_drop_all=True,
+        no_new_privs=True,
+        pids_limit=settings.docker_pids_limit,
+        memory_limit=settings.docker_memory_limit,
+        cpu_limit=settings.docker_cpu_limit,
+        container_name=container_name,
+        tmpfs=["/tmp"],
     )
+    stdout = _run_docker(cmd, timeout=settings.scanner_timeout_sast)
     return _parse(stdout)
