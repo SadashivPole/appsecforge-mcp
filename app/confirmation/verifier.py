@@ -1,25 +1,25 @@
-"""Remediation Verification Engine for AppSecForge-MCP v3.2.
+"""Remediation Verification Engine for AppSecForge-MCP v4.
 
 Re-scans findings to verify they have actually been fixed, enabling
 closed-loop vulnerability management. Deterministic — no LLM involved.
 
-Verification strategies:
-  * SAST (Semgrep SQLi etc.): re-run scanner against the same target file,
-    check if the same issue still appears at the same file:line.
-  * Dependency (Trivy): re-scan dependencies, check if the vulnerable
-    package version is still present.
-  * Secrets (TruffleHog): re-scan file, check if the secret pattern
-    still appears.
-  * DAST (ZAP): re-scan target URL, check if the alert still appears.
-  * Unknown scanner types: marked "cannot_verify" with reason.
+Verification matches by fingerprint (not line number), re-scans once per
+scan/target (not once per finding), and validates targets via
+resolve_scan_target/validate_url.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any
 
+from app.config import get_settings
+from app.guardrails.scope_policy import PolicyViolationError, resolve_scan_target, validate_url
 from app.schemas import Finding
 from app.scanners import dast_scanner, deps_scanner, sast_scanner, secrets_scanner
+from app.confirmation.status import RESOLVED, STILL_PRESENT, CANNOT_VERIFY, FindingStatus
+
+settings = get_settings()
 
 RESOLVED = "resolved"
 STILL_PRESENT = "still_present"
@@ -29,7 +29,7 @@ CANNOT_VERIFY = "cannot_verify"
 @dataclass
 class VerificationResult:
     finding_id: str
-    status: str  # resolved / still_present / cannot_verify
+    status: FindingStatus
     reason: str
     evidence: dict[str, Any]
 
@@ -223,3 +223,143 @@ def verify_findings(
     Returns (finding, result) pairs.
     """
     return [(f, verify_finding(f, target_path)) for f in findings]
+
+
+def verify_scan(
+    scan_id: str, target_path: str, scanner_names: list[str] | None = None
+) -> dict[str, Any]:
+    """Re-scan a target once and resolve all findings for that scan.
+
+    Runs each needed scanner exactly once (not once per finding), then
+    matches results against existing findings by fingerprint.
+
+    Args:
+        scan_id: The scan ID whose findings need verification.
+        target_path: The target path/URL to re-scan.
+        scanner_names: Which scanners to run (defaults to all used by
+            the original scan's findings).
+
+    Returns:
+        Dict with scan_id, target, scanners status, and per-finding
+        verification results.
+    """
+    # Validate target
+    try:
+        resolved = resolve_scan_target(target_path, settings)
+        target_str = str(resolved)
+    except PolicyViolationError as exc:
+        return {
+            "scan_id": scan_id,
+            "target": target_path,
+            "error": str(exc),
+            "results": [],
+        }
+
+    # Get existing findings for this scan
+    existing_findings = history.get_scan(scan_id)
+    if not existing_findings:
+        return {
+            "scan_id": scan_id,
+            "target": target_path,
+            "error": f"Scan {scan_id} not found or has no findings",
+            "results": [],
+        }
+
+    # Determine which scanners to run based on existing findings
+    tools_needed = {f.tool for f in existing_findings if f.tool}
+    if scanner_names:
+        tools_needed = set(scanner_names) & tools_needed
+
+    # Map tool name to scanner function
+    scanner_map = {
+        "trufflehog": secrets_scanner.scan,
+        "semgrep": sast_scanner.scan,
+        "trivy": deps_scanner.scan,
+        "zap": dast_scanner.scan,
+    }
+
+    # Run each scanner once, collect all current findings
+    all_current_findings: list[Finding] = []
+    scanner_status = {}
+    for tool in tools_needed:
+        fn = scanner_map.get(tool)
+        if not fn:
+            scanner_status[tool] = "skipped"
+            continue
+        try:
+            if tool == "zap":
+                # DAST needs a URL, validate it
+                try:
+                    validate_url(target_str)
+                except Exception:
+                    scanner_status[tool] = "blocked"
+                    continue
+                results = fn(target_str)
+            else:
+                results = fn(target_str)
+            results = correlator.correlate(results)
+            all_current_findings.extend(results)
+            scanner_status[tool] = "ok"
+        except Exception as exc:
+            scanner_status[tool] = f"failed: {exc}"
+
+    # Build a fingerprint index of current findings
+    current_by_fingerprint: dict[str, list[Finding]] = {}
+    for cf in all_current_findings:
+        if cf.fingerprint:
+            current_by_fingerprint.setdefault(cf.fingerprint, []).append(cf)
+
+    # Verify each existing finding by matching fingerprint
+    results = []
+    for f in existing_findings:
+        if not f.fingerprint:
+            results.append({
+                "finding_id": f.id,
+                "finding_uid": f.uid,
+                "previous_status": f.status,
+                "new_status": "cannot_verify",
+                "reason": "no fingerprint available for matching",
+                "evidence": {},
+            })
+            continue
+
+        current_matches = current_by_fingerprint.get(f.fingerprint, [])
+        if current_matches:
+            new_status = "still_present"
+            reason = f"Finding still present (matched by fingerprint {f.fingerprint})"
+            evidence = {
+                "matched_findings": [
+                    {
+                        "id": m.id,
+                        "tool": m.tool,
+                        "title": m.title,
+                        "severity": m.severity,
+                    }
+                    for m in current_matches
+                ],
+            }
+        else:
+            new_status = "resolved"
+            reason = "Finding no longer present on re-scan"
+            evidence = {"target": target_str}
+
+        results.append({
+            "finding_id": f.id,
+            "finding_uid": f.uid,
+            "previous_status": f.status,
+            "new_status": new_status,
+            "reason": reason,
+            "evidence": evidence,
+        })
+
+    return {
+        "scan_id": scan_id,
+        "target": target_str,
+        "scanners": scanner_status,
+        "results": results,
+    }
+
+
+# Import history here to avoid circular imports
+from app.db import history  # noqa: E402
+from app.engine import correlator  # noqa: E402

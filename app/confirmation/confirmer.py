@@ -21,17 +21,22 @@ import urllib.error
 from dataclasses import dataclass
 from typing import Any
 
+from app.config import get_settings
 from app.schemas import Finding
+from app.confirmation.status import (
+    CONFIRMED,
+    FALSE_POSITIVE,
+    UNCONFIRMED,
+    FindingStatus,
+)
 
-CONFIRMED = "confirmed"
-FALSE_POSITIVE = "false_positive"
-UNCONFIRMED = "unconfirmed"
+settings = get_settings()
 
 
 @dataclass
 class ConfirmationResult:
     finding_id: str
-    status: str  # confirmed / false_positive / unconfirmed
+    status: FindingStatus
     reason: str
     evidence: dict[str, Any]
 
@@ -369,21 +374,28 @@ def confirm_finding(f: Finding) -> ConfirmationResult:
     )
 
 
-def confirm_findings(findings: list[Finding]) -> list[tuple[Finding, ConfirmationResult]]:
-    """Confirm a list of findings and return (finding, result) pairs."""
-    return [(f, confirm_finding(f)) for f in findings]
+def confirm_findings(findings: list[Finding]) -> list[ConfirmationResult]:
+    """Confirm a list of findings and return results."""
+    return [confirm_finding(f) for f in findings]
 
 
-def apply_confirmations(findings: list[Finding], results: list[ConfirmationResult]) -> list[Finding]:
-    """Merge confirmation results back into findings as raw_evidence."""
+def apply_confirmations(
+    findings: list[Finding], results: list[ConfirmationResult]
+) -> list[tuple[Finding, ConfirmationResult]]:
+    """Merge confirmation results back into findings.
+
+    Returns (finding, result) pairs. Also persists status + reason to
+    raw_evidence (without secrets).
+    """
     result_map = {r.finding_id: r for r in results}
-    confirmed: list[Finding] = []
+    paired: list[tuple[Finding, ConfirmationResult]] = []
     for f in findings:
         r = result_map.get(f.id)
         if r:
             f.raw_evidence = dict(f.raw_evidence or {})
-            f.raw_evidence["confirmation_status"] = r.status
+            f.raw_evidence["confirmation_status"] = r.status.value
             f.raw_evidence["confirmation_reason"] = r.reason
             f.raw_evidence["confirmation_evidence"] = r.evidence
-        confirmed.append(f)
-    return confirmed
+            f.status = r.status  # type: ignore[assignment]
+        paired.append((f, r if r else ConfirmationResult(finding_id=f.id, status=UNCONFIRMED, reason="not confirmed", evidence={})))
+    return paired

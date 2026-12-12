@@ -349,10 +349,10 @@ def test_confirm_findings_dispatch():
     results = confirm_findings(findings)
     assert len(results) == 2
 
-    dep_result = results[0][1]
+    dep_result = results[0]
     assert dep_result.status == "confirmed"
 
-    sqli_result = results[1][1]
+    sqli_result = results[1]
     assert sqli_result.status == "unconfirmed"
 
 
@@ -377,11 +377,11 @@ def test_apply_confirmations():
         ),
     ]
     results = confirm_findings(findings)
-    confirmed = apply_confirmations(findings, [r for _, r in results])
+    confirmed = apply_confirmations(findings, results)
 
-    assert confirmed[0].raw_evidence["confirmation_status"] == "confirmed"
-    assert "confirmation_reason" in confirmed[0].raw_evidence
-    assert "confirmation_evidence" in confirmed[0].raw_evidence
+    assert confirmed[0][0].raw_evidence["confirmation_status"] == "confirmed"
+    assert "confirmation_reason" in confirmed[0][0].raw_evidence
+    assert "confirmation_evidence" in confirmed[0][0].raw_evidence
 
 
 # --- Verification engine tests ---

@@ -10,17 +10,29 @@ from concurrent.futures import ThreadPoolExecutor
 
 import click
 
-from app.confirmation.confirmer import confirm_findings, apply_confirmations, CONFIRMED, FALSE_POSITIVE, UNCONFIRMED
+from app.config import get_settings
+from app.confirmation.confirmer import (
+    confirm_findings,
+    apply_confirmations,
+    CONFIRMED,
+    FALSE_POSITIVE,
+    UNCONFIRMED,
+)
 from app.db import history
 from app.engine import correlator
-from app.guardrails.scope_policy import PolicyViolationError, validate_path
+from app.guardrails.scope_policy import PolicyViolationError, resolve_scan_target, validate_url
 from app.reporters import (
-    docx_reporter, excel_reporter, markdown_reporter, pdf_reporter, sarif_reporter,
+    docx_reporter,
+    excel_reporter,
+    markdown_reporter,
+    pdf_reporter,
+    sarif_reporter,
     sbom_reporter,
 )
-from app.scanners import deps_scanner, sast_scanner, secrets_scanner
+from app.scanners import dast_scanner, deps_scanner, sast_scanner, secrets_scanner
 from app.schemas import Finding
-from app.confirmation.confirmer import confirm_findings, apply_confirmations, CONFIRMED, FALSE_POSITIVE, UNCONFIRMED
+
+settings = get_settings()
 
 REPORTERS = {
     "md": markdown_reporter.generate,
@@ -95,20 +107,20 @@ def cli():
     show_default=True,
     help="Generate SBOM (CycloneDX or SPDX) alongside other reports.",
 )
-def scan(target, formats, fail_on, sbom):
+def scan(target, formats, fail_on, allow_partial=False, sbom=None):
     """Run secrets + SAST + dependency scans against TARGET and write reports."""
-    target = os.path.abspath(target)
     try:
-        validate_path(AUTHORIZED_ROOT, target)
+        resolved = resolve_scan_target(target)
+        target_str = str(resolved)
     except PolicyViolationError as exc:
         click.secho(str(exc), fg="red")
-        raise SystemExit(1)
+        raise SystemExit(2)
 
     findings = correlator.correlate(
-        _run_scanners_in_parallel(target)
+        _run_scanners_in_parallel(target_str)
     )
     scan_id = history.new_scan_id()
-    history.record_scan(scan_id, target, findings)
+    history.record_scan(scan_id, target_str, findings)
     click.secho(f"Scan {scan_id}: {len(findings)} findings", fg="green")
 
     exit_code = _fail_on_check(findings, fail_on.upper())
@@ -118,13 +130,14 @@ def scan(target, formats, fail_on, sbom):
             fg="red",
         )
 
-    os.makedirs(REPORT_DIR, exist_ok=True)
+    out_dir = settings.data_dir / "reports"
+    out_dir.mkdir(parents=True, exist_ok=True)
     for fmt in [f.strip() for f in formats.split(",") if f.strip()]:
         if fmt not in REPORTERS:
             click.secho(f"skipping unsupported format: {fmt}", fg="yellow")
             continue
-        out = os.path.join(REPORT_DIR, f"{scan_id}.{fmt}")
-        REPORTERS[fmt](findings, out)
+        out = out_dir / f"{scan_id}.{fmt}"
+        REPORTERS[fmt](findings, str(out))
         click.secho(f"  wrote {out}", fg="cyan")
 
     raise SystemExit(exit_code)
@@ -139,26 +152,21 @@ def scan(target, formats, fail_on, sbom):
     show_default=True,
     help="SBOM format to generate.",
 )
-def sbom_cmd(target, format):
+def sbom(target, format):
     """Generate an SBOM (CycloneDX or SPDX) for TARGET."""
-    target = os.path.abspath(target)
     try:
-        validate_path(AUTHORIZED_ROOT, target)
+        resolved = resolve_scan_target(target)
+        target_str = str(resolved)
     except PolicyViolationError as exc:
         click.secho(str(exc), fg="red")
-        raise SystemExit(1)
+        raise SystemExit(2)
 
     scan_id = history.new_scan_id()
-    os.makedirs(REPORT_DIR, exist_ok=True)
-    out = os.path.join(REPORT_DIR, f"{scan_id}.{format}")
+    out_dir = settings.data_dir / "reports"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"{scan_id}.{format}"
 
-    if format == "cyclonedx":
-        sbom_reporter.generate_cyclonedx([], out, target)
-    elif format == "spdx":
-        sbom_reporter.generate_spdx([], out, target)
-    else:
-        click.secho(f"Unsupported SBOM format: {format}", fg="red")
-        raise SystemExit(1)
+    sbom_reporter.generate([], str(out), target_str)
 
     click.secho(f"SBOM {format}: {scan_id}", fg="green")
     click.secho(f"  wrote {out}", fg="cyan")
@@ -199,42 +207,151 @@ def confirm(scan_id: str):
         )
 
 
-if __name__ == "__main__":
-    cli()
+@cli.command(name="dast")
+@click.argument("url")
+@click.option("--spider-minutes", default=1, type=int, help="ZAP spider minutes")
+def dast(url, spider_minutes):
+    """Run ZAP baseline DAST scan against a local URL."""
+    try:
+        validate_url(url)
+    except PolicyViolationError as exc:
+        click.secho(str(exc), fg="red")
+        raise SystemExit(2)
+
+    try:
+        findings = dast_scanner.scan(url, spider_minutes=spider_minutes)
+    except Exception as exc:
+        click.secho(f"DAST scan failed: {exc}", fg="red")
+        raise SystemExit(3)
+
+    findings = correlator.correlate(findings)
+    scan_id = history.new_scan_id()
+    history.record_scan(scan_id, url, findings)
+    click.secho(f"DAST scan {scan_id}: {len(findings)} findings", fg="green")
+
+    out_dir = settings.data_dir / "reports"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for fmt in ["md", "sarif"]:
+        if fmt not in REPORTERS:
+            continue
+        out = out_dir / f"{scan_id}.{fmt}"
+        REPORTERS[fmt](findings, str(out))
+        click.secho(f"  wrote {out}", fg="cyan")
 
 
-@cli.command()
+@cli.command(name="verify-scan")
 @click.argument("scan_id")
-@click.argument("finding_id", type=int)
 @click.option(
     "--target",
     required=True,
     help="Target path or URL to re-scan for verification.",
 )
-def verify(scan_id: str, finding_id: int, target: str):
-    """Verify a finding by re-scanning TARGET and update its status."""
-    import re
-
+def verify_scan_cmd(scan_id: str, target: str):
+    """Verify all findings in a scan by re-scanning TARGET once."""
     if not re.match(r"^[a-zA-Z0-9_-]+$", scan_id):
         click.secho(f"Invalid scan_id (traversal attempt): {scan_id}", fg="red")
         raise SystemExit(1)
 
-    result = history.verify_finding_in_db(finding_id, target)
+    from app.confirmation.verifier import verify_scan as vs
+    result = vs(scan_id, target)
 
     if "error" in result:
         click.secho(result["error"], fg="red")
         raise SystemExit(1)
 
-    status = result["new_status"]
-    status_color = "green" if status == "resolved" else ("yellow" if status == "still_present" else "blue")
+    click.secho(f"Verification complete for scan {scan_id}", fg="green")
+    click.secho(f"  Target: {result['target']}", fg="cyan")
 
-    click.secho(f"Verification complete for finding {finding_id}", fg="green")
-    click.secho(f"  Previous status: {result['previous_status']}", fg="cyan")
-    click.secho(f"  New status: {status}", fg=status_color)
-    click.secho(f"  Verification: {result['verification_status']}", fg="cyan")
-    click.secho(f"  Reason: {result['reason']}", fg="white")
+    for scanner, status in result.get("scanners", {}).items():
+        click.secho(f"  Scanner {scanner}: {status}", fg="cyan")
 
-    if result["evidence"]:
-        click.secho(f"  Evidence:", fg="cyan")
-        for k, v in result["evidence"].items():
-            click.secho(f"    {k}: {v}", fg="white")
+    for r in result.get("results", []):
+        status_color = "green" if r["new_status"] == "resolved" else (
+            "yellow" if r["new_status"] == "still_present" else "blue"
+        )
+        click.secho(
+            f"  [{str(r['new_status']).upper():13}] {r.get('finding_id', '?')}: {r['reason']}",
+            fg=status_color,
+        )
+
+
+@cli.command(name="diff")
+@click.argument("older_scan_id")
+@click.argument("newer_scan_id")
+def diff(older_scan_id: str, newer_scan_id: str):
+    """Compare two scans by fingerprint: new, fixed, unchanged."""
+    for sid in (older_scan_id, newer_scan_id):
+        if not re.match(r"^[a-zA-Z0-9_-]+$", sid):
+            click.secho(f"Invalid scan_id: {sid}", fg="red")
+            raise SystemExit(1)
+
+    comparison = history.compare_scans(older_scan_id, newer_scan_id)
+    click.secho(f"Diff {older_scan_id} -> {newer_scan_id}", fg="green")
+    click.secho(f"  New: {len(comparison['new'])}", fg="red")
+    click.secho(f"  Fixed: {len(comparison['fixed'])}", fg="green")
+    click.secho(f"  Unchanged: {len(comparison['unchanged'])}", fg="blue")
+
+
+@cli.command(name="list")
+def list_scans_cmd():
+    """List all scan runs."""
+    scans = history.list_scans()
+    if not scans:
+        click.secho("No scans found.", fg="yellow")
+        return
+    for s in scans:
+        partial = " (partial)" if s.get("partial") else ""
+        click.secho(
+            f"  {s['scan_id']}  {s['started_at']}  {s['findings_count']} findings{partial}",
+            fg="cyan",
+        )
+
+
+@cli.command(name="show")
+@click.argument("scan_id")
+def show(scan_id: str):
+    """Show details and findings for a scan."""
+    if not re.match(r"^[a-zA-Z0-9_-]+$", scan_id):
+        click.secho(f"Invalid scan_id: {scan_id}", fg="red")
+        raise SystemExit(1)
+
+    findings = history.get_scan(scan_id)
+    if not findings:
+        click.secho(f"Scan {scan_id} not found or has no findings.", fg="yellow")
+        raise SystemExit(1)
+
+    click.secho(f"Scan {scan_id}: {len(findings)} findings", fg="green")
+    for f in findings:
+        click.secho(
+            f"  [{f.severity}] {f.tool}: {f.title} [{f.file_path}:{f.line}]",
+            fg="cyan",
+        )
+
+
+@cli.command(name="doctor")
+def doctor():
+    """Check system health: Python, Docker, images, data dir."""
+    import subprocess
+
+    click.secho("AppSecForge-MCP Doctor", fg="green", bold=True)
+
+    import sys
+    click.secho(f"  Python: {sys.version.split()[0]}", fg="cyan")
+
+    try:
+        proc = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"],
+                              capture_output=True, text=True, timeout=10)
+        if proc.returncode == 0:
+            click.secho(f"  Docker: {proc.stdout.strip()}", fg="green")
+        else:
+            click.secho(f"  Docker: not available", fg="red")
+    except Exception:
+        click.secho(f"  Docker: not available", fg="red")
+
+    click.secho(f"  Data dir: {settings.data_dir}", fg="cyan")
+    click.secho(f"  API token: {'set' if settings.api_token else 'not set (dev mode)'}", fg="cyan")
+    click.secho(f"  Network verification: {'enabled' if settings.allow_network_verification else 'disabled'}", fg="cyan")
+
+
+if __name__ == "__main__":
+    cli()
