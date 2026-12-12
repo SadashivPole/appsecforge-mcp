@@ -1,0 +1,28 @@
+# docker-compose.yml for AppSecForge-MCP
+#
+# WARNING: Mounting /var/run/docker.sock grants host-root-equivalent access.
+# The scanner containers need Docker access to run Trivy, Semgrep, TruffleHog,
+# and ZAP. If you do not need containerized scanning, remove the socket mount
+# and run scanners on the host instead.
+services:
+  appsecforge-api:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      - APPSECFORGE_API_TOKEN=${APPSECFORGE_API_TOKEN}
+      - APPSECFORGE_DATA_DIR=/app/data
+      - APPSECFORGE_ALLOW_NETWORK_VERIFICATION=false
+    volumes:
+      - ./data:/app/data
+      # Uncomment only if you need containerized scanning:
+      # - /var/run/docker.sock:/var/run/docker.sock
+    command: ["python", "-m", "app.api.main"]
+    restart: unless-stopped
+
+  appsecforge-mcp:
+    build: .
+    environment:
+      - APPSECFORGE_MCP_TRANPORT=stdio
+    command: ["python", "-m", "app.mcp_server", "--transport", "stdio"]
+    restart: unless-stopped

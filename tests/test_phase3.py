@@ -199,3 +199,80 @@ def test_finding_lifecycle_status_update(tmp_path):
     # Non-existent finding id returns False
     assert history.update_finding_status(999999, "open") is False
     assert history.get_finding_status(999999) is None
+
+
+# --- SARIF validation tests (F13) ---
+
+def test_sarif_report_validates_against_schema(tmp_path):
+    """SARIF output validates against the official 2.1.0 schema (F13)."""
+    from app.reporters.sarif_reporter import generate, validate_sarif
+    from app.schemas import Finding
+
+    findings = [
+        Finding(
+            id="semgrep:SECURITY:1:a.py:10",
+            tool="semgrep",
+            severity="HIGH",
+            title="SQL Injection",
+            description="Unsanitized input in SQL query",
+            file_path="a.py",
+            line=10,
+            cwe="CWE-89",
+            owasp_category="A03:2021",
+            mitre_attack="T1190",
+            remediation="Use parameterized queries",
+            raw_evidence={},
+            rule_id="security.sqli",
+            fingerprint="fp-sqli-001",
+        ),
+        Finding(
+            id="trufflehog:2:b.py:5",
+            tool="trufflehog",
+            severity="CRITICAL",
+            title="AWS Access Key",
+            description="Hardcoded AWS credential",
+            file_path="b.py",
+            line=5,
+            cwe=None,
+            mitre_attack="T1552",
+            remediation="Rotate the credential",
+            raw_evidence={},
+            rule_id="detector.aws",
+            fingerprint="fp-aws-002",
+        ),
+    ]
+    out = tmp_path / "test.sarif"
+    generate(findings, str(out))
+
+    # Validate with basic checker (jsonschema may not be installed)
+    assert validate_sarif(str(out)) is True
+
+    # Validate structure manually
+    import json
+    with open(out, encoding="utf-8") as fh:
+        sarif = json.load(fh)
+    assert sarif["version"] == "2.1.0"
+    assert len(sarif["runs"]) == 1
+    run = sarif["runs"][0]
+    assert "tool" in run
+    assert "driver" in run["tool"]
+    assert run["tool"]["driver"]["name"] == "AppSecForge-MCP"
+    assert "rules" in run["tool"]["driver"]
+    assert len(run["tool"]["driver"]["rules"]) == 2
+    assert len(run["results"]) == 2
+    assert run["results"][0]["ruleId"] == "security.sqli"
+    assert run["results"][1]["ruleId"] == "detector.aws"
+    assert "partialFingerprints" in run["results"][0]
+    assert "primary" in run["results"][0]["partialFingerprints"]
+    assert "invocations" in run
+    assert run["invocations"][0]["executionSuccessful"] is True
+
+
+def test_sarif_invalid_rejected(tmp_path):
+    """Invalid SARIF is rejected by validator (F13)."""
+    from app.reporters.sarif_reporter import validate_sarif
+
+    out = tmp_path / "invalid.sarif"
+    out.write_text('{"version": "2.0.0", "runs": []}', encoding="utf-8")
+    assert validate_sarif(str(out)) is False
+

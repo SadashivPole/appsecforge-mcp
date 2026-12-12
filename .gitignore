@@ -13,3 +13,20 @@ reports/
 
 # Audit logs (SIEM) - never commit
 *.log
+
+# Data directory (SQLite DB, reports, secret key)
+.appsecforge/
+
+# Coverage and cache
+.coverage
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets baseline
+.secrets.baseline
+
+# OS-generated
+.DS_Store
+Thumbs.db
+
