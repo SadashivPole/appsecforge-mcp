@@ -140,7 +140,7 @@ def scan(target_path: str) -> list[Finding]:
         memory_limit=settings.docker_memory_limit,
         cpu_limit=settings.docker_cpu_limit,
         container_name=container_name,
-        tmpfs=["/tmp"],
+        tmpfs=["/tmp", "/root/.semgrep"],
     )
     stdout = _run_docker(cmd, timeout=settings.scanner_timeout_sast)
     return _parse(stdout)

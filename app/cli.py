@@ -6,6 +6,7 @@ Usage:
 from __future__ import annotations
 
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 
 import click
@@ -166,7 +167,7 @@ def sbom(target, format):
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f"{scan_id}.{format}"
 
-    sbom_reporter.generate([], str(out), target_str)
+    sbom_reporter.generate_sbom(target_str, "cyclonedx", str(out), allow_degraded=False)
 
     click.secho(f"SBOM {format}: {scan_id}", fg="green")
     click.secho(f"  wrote {out}", fg="cyan")
@@ -188,21 +189,19 @@ def confirm(scan_id: str):
         raise SystemExit(1)
 
     results = confirm_findings(findings)
-    confirmed_findings = apply_confirmations(findings, results)
-
-    confirmed_count = sum(1 for _, r in results if r.status == CONFIRMED)
-    false_positive_count = sum(1 for _, r in results if r.status == FALSE_POSITIVE)
-    unconfirmed_count = sum(1 for _, r in results if r.status == UNCONFIRMED)
+    confirmed_count = sum(1 for r in results if r.status == CONFIRMED)
+    false_positive_count = sum(1 for r in results if r.status == FALSE_POSITIVE)
+    unconfirmed_count = sum(1 for r in results if r.status == UNCONFIRMED)
 
     click.secho(f"Confirmation complete for scan {scan_id}", fg="green")
     click.secho(f"  Confirmed: {confirmed_count}", fg="green")
     click.secho(f"  False positives: {false_positive_count}", fg="yellow")
     click.secho(f"  Unconfirmed: {unconfirmed_count}", fg="blue")
 
-    for f, r in results:
+    for r in results:
         status_color = "green" if r.status == CONFIRMED else ("red" if r.status == FALSE_POSITIVE else "blue")
         click.secho(
-            f"  [{r.status.upper():13}] {f.title[:60]:60} [{f.file_path}:{f.line}]",
+            f"  [{r.status.upper():13}] {r.finding_id}: {r.reason}",
             fg=status_color,
         )
 

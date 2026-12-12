@@ -87,17 +87,14 @@ def scan(target_path: str) -> list[Finding]:
     cmd = build_docker_cmd(
         image=TRIVY_IMAGE,
         args=[
-            arg for arg in [
-                "fs",
-                "--quiet",
-                "--format",
-                "json",
-                "--scanners",
-                settings.trivy_scanners,
-                "--no-progress",
-                "--skip-db-update" if settings.trivy_skip_db_update else None,
-                CONTAINER_TARGET,
-            ] if arg
+            "fs",
+            "--quiet",
+            "--format",
+            "json",
+            "--scanners",
+            settings.trivy_scanners,
+            "--no-progress",
+            CONTAINER_TARGET,
         ],
         mounts=[(host_root, CONTAINER_TARGET, True)],
         network="none",
